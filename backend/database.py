@@ -1,4 +1,5 @@
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from pathlib import Path
 from settings import DB_PATH, GOOGLE_CALENDAR_ID
 
 transaction_connection: ContextVar[sqlite3.Connection | None] = ContextVar('transaction_connection', default=None)
+UNIFIED_CONVERSATION_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, 'norn:unified-conversation'))
 
 
 class ConnectionLease:
@@ -99,6 +101,8 @@ def initialize_database() -> None:
             );
             CREATE INDEX IF NOT EXISTS ix_messages_conversation
                 ON messages(conversation_id, id);
+            CREATE INDEX IF NOT EXISTS ix_messages_chronological
+                ON messages(julianday(created_at), id);
             CREATE TABLE IF NOT EXISTS events (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -455,5 +459,15 @@ def get_conversation_messages(conversation_id: str, limit: int = 20) -> list[dic
             WHERE conversation_id = ? ORDER BY id DESC LIMIT ?
             ''',
             (conversation_id, limit),
+        ).fetchall()
+    return [dict(row) for row in reversed(rows)]
+
+
+def get_unified_conversation_messages(limit: int = 20) -> list[dict[str, str]]:
+    with closing(open_database()) as connection:
+        rows = connection.execute(
+            '''SELECT role, content FROM messages
+               ORDER BY julianday(created_at) DESC, id DESC LIMIT ?''',
+            (limit,),
         ).fetchall()
     return [dict(row) for row in reversed(rows)]

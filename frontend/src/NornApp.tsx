@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
   AudioLines,
@@ -32,8 +32,8 @@ import useSpeech from './useSpeech'
 import useHandsFree, { type VoiceReplyTiming } from './useHandsFree'
 import WakeCalibrationDialog from './WakeCalibrationDialog'
 
-type Message = { role: 'user' | 'assistant'; content: string; created_at?: string }
-type Conversation = { id: string; title: string; updated_at: string }
+type Message = { id?: number; role: 'user' | 'assistant'; content: string; created_at?: string }
+type MessagePage = { messages: Message[]; next_before: number | null }
 type ApiStatus = {
   stt: { engine: string; model: string; device: string; model_loaded: boolean }
   llm: { configured: boolean; model: string }
@@ -170,15 +170,18 @@ async function responseError(response: Response) {
 export default function NornApp() {
   const speech = useSpeech()
   const [status, setStatus] = useState<ApiStatus | null>(null)
-  const [conversations, setConversations] = useState<Conversation[]>([])
-  const [activeId, setActiveId] = useState<string | null>(() => localStorage.getItem('norn.activeConversation'))
+  const [activeId, setActiveId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
+  const [nextBefore, setNextBefore] = useState<number | null>(null)
+  const [chatLoadState, setChatLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [chatAttempt, setChatAttempt] = useState(0)
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [draft, setDraft] = useState('')
   const [voiceState, setVoiceState] = useState<VoiceState>('idle')
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [isSending, setIsSending] = useState(false)
   const [error, setError] = useState('')
-  const [scheduleNotice, setScheduleNotice] = useState<{ text: string; conversationId: string } | null>(null)
+  const [scheduleNotice, setScheduleNotice] = useState<string | null>(null)
   const noticeBusy = useRef(false)
   const [calibrationRequired, setCalibrationRequired] = useState(false)
   const [showSettings, setShowSettings] = useState(
@@ -203,6 +206,8 @@ export default function NornApp() {
   const chunksRef = useRef<Blob[]>([])
   const recordingStartedAt = useRef(0)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const messageListRef = useRef<HTMLDivElement | null>(null)
+  const previousScrollRef = useRef<{ anchor: Element; top: number } | null>(null)
   const handsFree = useHandsFree({
     processing: isSending || ['loading', 'generating'].includes(speech.state),
     playing: speech.state === 'playing',
@@ -216,19 +221,17 @@ export default function NornApp() {
   const receiveNotices = useEffectEvent((result: { conversation_id: string | null; messages: Message[] }, requestedId: string | null) => {
     if (!result.messages.length || !result.conversation_id) return
     const text = result.messages.map((message) => message.content).join('\n')
-    setScheduleNotice({ text, conversationId: result.conversation_id })
+    setScheduleNotice(text)
     if (activeId === requestedId) {
-      localStorage.setItem('norn.activeConversation', result.conversation_id)
       setActiveId(result.conversation_id)
       setMessages((current) => [...current, ...result.messages])
       handsFree.beginReply()
       void speech.speak(text)
     }
-    void refreshConversations()
   })
 
   const pollSchedule = useEffectEvent(async () => {
-    if (noticeBusy.current || isSending || voiceState !== 'idle' || calibrationRequired
+    if (!activeId || noticeBusy.current || isSending || voiceState !== 'idle' || calibrationRequired
       || ['loading', 'generating', 'playing'].includes(speech.state)
       || ['starting', 'listening', 'processing', 'playing'].includes(handsFree.phase)) return
     noticeBusy.current = true
@@ -239,8 +242,9 @@ export default function NornApp() {
         body: JSON.stringify({ conversation_id: requestedId }),
       })
       if (response.status === 404) {
-        localStorage.removeItem('norn.activeConversation')
         setActiveId(null)
+        setChatLoadState('error')
+        setError('会話が見つかりません。会話を再読み込みしてください。')
       } else if (response.ok) {
         receiveNotices(await response.json() as { conversation_id: string | null; messages: Message[] }, requestedId)
       }
@@ -265,10 +269,6 @@ export default function NornApp() {
       })
       .then((value) => { if (active) setStatus(value) })
       .catch(() => { if (active) setError('バックエンドが起動していません。READMEの手順で起動してください。') })
-    fetch('/api/conversations')
-      .then((response) => (response.ok ? response.json() : []))
-      .then((value: Conversation[]) => { if (active) setConversations(value) })
-      .catch(() => undefined)
     fetch('/api/wake/status')
       .then((response) => response.ok ? response.json() : null)
       .then((value: { calibration_required?: boolean; available?: boolean } | null) => {
@@ -279,6 +279,28 @@ export default function NornApp() {
       .catch(() => undefined)
     return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    let active = true
+    fetch('/api/unified-conversation/open', { method: 'POST' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await responseError(response))
+        return await response.json() as MessagePage & { conversation_id: string }
+      })
+      .then((value) => {
+        if (!active) return
+        setActiveId(value.conversation_id)
+        setMessages(value.messages)
+        setNextBefore(value.next_before)
+        setChatLoadState('ready')
+      })
+      .catch((reason) => {
+        if (!active) return
+        setChatLoadState('error')
+        setError(reason instanceof Error ? reason.message : '会話を読み込めませんでした。')
+      })
+    return () => { active = false }
+  }, [chatAttempt])
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('googleCalendar') !== 'connected') return
@@ -344,28 +366,18 @@ export default function NornApp() {
     return () => window.clearInterval(timer)
   }, [view])
 
-  useEffect(() => {
-    if (!activeId) {
+  useLayoutEffect(() => {
+    const previous = previousScrollRef.current
+    const list = messageListRef.current
+    if (list && previous && previous.anchor.isConnected) {
+      list.scrollTop += previous.anchor.getBoundingClientRect().top - previous.top
+      window.scrollBy(0, previous.anchor.getBoundingClientRect().top - previous.top)
+      previousScrollRef.current = null
       return
     }
-    let active = true
-    fetch(`/api/conversations/${activeId}/messages`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error()
-        return (await response.json()) as Message[]
-      })
-      .then((value) => { if (active) setMessages(value) })
-      .catch(() => {
-        if (!active) return
-        localStorage.removeItem('norn.activeConversation')
-        setActiveId(null)
-      })
-    return () => { active = false }
-  }, [activeId])
-
-  useEffect(() => {
+    previousScrollRef.current = null
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [messages, voiceState, isSending])
+  }, [messages, view])
 
   useEffect(() => {
     if (voiceState !== 'recording') return
@@ -380,11 +392,6 @@ export default function NornApp() {
     streamRef.current?.getTracks().forEach((track) => track.stop())
   }, [])
 
-  async function refreshConversations() {
-    const response = await fetch('/api/conversations')
-    if (response.ok) setConversations((await response.json()) as Conversation[])
-  }
-
   async function planProjectTasks(project: {
     id: string
     title: string
@@ -393,6 +400,7 @@ export default function NornApp() {
     goal_title: string | null
   }) {
     if (!status?.llm.configured) throw new Error('LLMが未設定です。設定後に会話からタスクを依頼してください。')
+    if (!activeId) throw new Error('会話を読み込んでからお試しください。')
     if (isSending) throw new Error('別の会話処理が進行中です。')
     speech.stop()
     setError('')
@@ -417,11 +425,8 @@ export default function NornApp() {
         user_message: Message
         assistant_message: Message
       }
-      localStorage.setItem('norn.activeConversation', result.conversation_id)
-      setActiveId(result.conversation_id)
       setMessages((current) => [...current, result.user_message, result.assistant_message])
       void speech.speak(result.assistant_message.content)
-      await refreshConversations()
       return result.assistant_message.content
     } finally {
       setIsSending(false)
@@ -500,6 +505,10 @@ export default function NornApp() {
 
   async function sendChatContent(content: string, signal?: AbortSignal): Promise<VoiceReplyTiming | null> {
     if (!content.trim() || isSending || signal?.aborted) return null
+    if (!activeId) {
+      setError('会話を読み込んでからお試しください。')
+      return null
+    }
     speech.stop()
     setError('')
     setIsSending(true)
@@ -524,13 +533,10 @@ export default function NornApp() {
         assistant_message: Message
         timings_ms: { server_ms: number; llm_ms: number; processing_ms: number }
       }
-      localStorage.setItem('norn.activeConversation', result.conversation_id)
-      setActiveId(result.conversation_id)
       setMessages((current) => [...current, result.user_message, result.assistant_message])
       setDraft('')
       setCalendarRefresh((current) => current + 1)
       const playback = speech.speak(result.assistant_message.content)
-      await refreshConversations()
       return {
         chatMs: performance.now() - chatStartedAt,
         serverMs: result.timings_ms.server_ms,
@@ -547,14 +553,23 @@ export default function NornApp() {
     }
   }
 
-  function startNewConversation() {
-    handsFree.endSession()
-    speech.stop()
-    localStorage.removeItem('norn.activeConversation')
-    setActiveId(null)
-    setMessages([])
-    setDraft('')
-    setError('')
+  async function loadOlderMessages() {
+    if (nextBefore === null || loadingOlder) return
+    setLoadingOlder(true)
+    try {
+      const response = await fetch(`/api/unified-conversation/messages?before=${nextBefore}`)
+      if (!response.ok) throw new Error(await responseError(response))
+      const page = await response.json() as MessagePage
+      const list = messageListRef.current
+      const anchor = list?.querySelector('.message-row')
+      if (anchor) previousScrollRef.current = { anchor, top: anchor.getBoundingClientRect().top }
+      setMessages((current) => [...page.messages, ...current])
+      setNextBefore(page.next_before)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '過去の会話を読み込めませんでした。')
+    } finally {
+      setLoadingOlder(false)
+    }
   }
 
   function openNewEvent() {
@@ -751,24 +766,9 @@ export default function NornApp() {
           <div className="brand-mark" aria-hidden="true"><AudioLines size={22} /></div>
           <div><div className="brand-name">NORN</div><div className="brand-subtitle">PERSONAL SYSTEM</div></div>
         </div>
-        <button className="new-conversation" type="button" onClick={startNewConversation}>
-          <Plus size={17} /><span>新しい会話</span><span className="shortcut">N</span>
+        <button className="open-conversation" type="button" onClick={() => setView('chat')}>
+          <AudioLines size={17} /><span>会話を開く</span>
         </button>
-        <div className="sidebar-section-label">会話履歴</div>
-        <nav className="conversation-list" aria-label="会話履歴">
-          {conversations.length === 0 ? <div className="empty-history">会話はまだありません</div> : conversations.map((conversation) => (
-            <button
-              className={`conversation-link ${activeId === conversation.id ? 'is-active' : ''}`}
-              key={conversation.id}
-              type="button"
-              onClick={() => { handsFree.endSession(); speech.stop(); setActiveId(conversation.id) }}
-              title={conversation.title}
-            >
-              <span className="conversation-title">{conversation.title}</span>
-              <span className="conversation-date">{formatDate(conversation.updated_at)}</span>
-            </button>
-          ))}
-        </nav>
         <div className="sidebar-bottom">
           <div className="local-status">
             <span className="status-indicator" />
@@ -805,16 +805,20 @@ export default function NornApp() {
 
         {scheduleNotice && <div className="schedule-notice" role="status">
           <Clock3 size={18} aria-hidden="true" />
-          <p>{scheduleNotice.text}</p>
-          <button className="icon-button" type="button" title="会話で返答" aria-label="会話で返答" onClick={() => {
-            if (activeId !== scheduleNotice.conversationId) { handsFree.endSession(); speech.stop(); setActiveId(scheduleNotice.conversationId) }
-            setView('chat')
-          }}><AudioLines size={18} /></button>
+          <p>{scheduleNotice}</p>
+          <button className="icon-button" type="button" title="会話で返答" aria-label="会話で返答" onClick={() => setView('chat')}><AudioLines size={18} /></button>
           <button className="icon-button" type="button" title="通知を閉じる" aria-label="通知を閉じる" onClick={() => setScheduleNotice(null)}><Check size={18} /></button>
         </div>}
 
         {view === 'chat' ? <section className="conversation-stage" aria-label="会話">
-          {messages.length === 0 ? (
+          {chatLoadState === 'loading' ? (
+            <div className="welcome-state" role="status">会話を読み込んでいます…</div>
+          ) : chatLoadState === 'error' ? (
+            <div className="welcome-state">
+              <p>会話を読み込めませんでした。</p>
+              <button type="button" onClick={() => { setError(''); setChatLoadState('loading'); setChatAttempt((value) => value + 1) }}>再読み込み</button>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="welcome-state">
               <div className="welcome-orbit" aria-hidden="true">
                 <div className="orbit-ring orbit-ring-outer" /><div className="orbit-ring orbit-ring-inner" />
@@ -833,9 +837,12 @@ export default function NornApp() {
               </div>
             </div>
           ) : (
-            <div className="message-list">
+            <div className="message-list" ref={messageListRef}>
+              {nextBefore !== null && <button className="older-messages" type="button" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>
+                {loadingOlder ? '読み込み中…' : '過去の会話を読み込む'}
+              </button>}
               {messages.map((message, index) => (
-                <article className={`message-row ${message.role}`} key={`${message.created_at ?? index}-${index}`}>
+                <article className={`message-row ${message.role}`} key={message.id ?? `${message.created_at ?? 'message'}-${index}`}>
                   <div className="message-avatar" aria-hidden="true">{message.role === 'assistant' ? <AudioLines size={16} /> : 'YOU'}</div>
                   <div className="message-body">
                     <div className="message-label">{message.role === 'assistant' ? 'NORN' : 'あなた'}{message.created_at && <time>{formatDate(message.created_at)}</time>}</div>
@@ -946,7 +953,7 @@ export default function NornApp() {
                   disabled={voiceState === 'transcribing' || isSending} />
                 <div className="draft-meta"><span>{voiceState === 'recording' ? '話し終えたら停止してください' : '音声のほか、ここに入力して送信できます'}</span><span>{draft.length}/4000</span></div>
               </div>
-              <button className="send-button" type="submit" disabled={!draft.trim() || isSending || voiceState !== 'idle'} aria-label="メッセージを送信" title="送信">
+              <button className="send-button" type="submit" disabled={!activeId || !draft.trim() || isSending || voiceState !== 'idle'} aria-label="メッセージを送信" title="送信">
                 {isSending ? <span className="send-spinner" /> : <Send size={18} />}
               </button>
             </div>

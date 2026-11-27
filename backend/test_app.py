@@ -2045,6 +2045,121 @@ def test_chat_saves_messages_and_returns_reply(monkeypatch, tmp_path):
     assert [message['role'] for message in history.json()] == ['user', 'assistant']
 
 
+def test_unified_conversation_preserves_history_and_paginates_chronologically(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'unified.sqlite3')
+    monkeypatch.setattr(chat_module, 'LLM_MODEL', 'test-model')
+    received = []
+
+    async def fake_reply(messages, conversation_id=None):
+        received.append(messages)
+        assert conversation_id == database_module.UNIFIED_CONVERSATION_ID
+        return '続きの返答'
+
+    monkeypatch.setattr(chat_module, 'generate_llm_reply', fake_reply)
+    conversation_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    with TestClient(norn_app.app) as client:
+        start = datetime.now(ZoneInfo('UTC')) - timedelta(days=1)
+        with closing(database_module.open_database()) as connection:
+            for conversation_id in conversation_ids:
+                connection.execute(
+                    'INSERT INTO conversations VALUES (?, ?, ?, ?)',
+                    (conversation_id, '古い会話', start.isoformat(), start.isoformat()),
+                )
+            for index in reversed(range(110)):
+                instant = start + timedelta(minutes=index)
+                if index % 2:
+                    instant = instant.astimezone(ZoneInfo('Asia/Tokyo'))
+                connection.execute(
+                    'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+                    (conversation_ids[index % 2], 'user', f'架空の発言{index}', instant.isoformat()),
+                )
+            connection.commit()
+        opened = client.post('/api/unified-conversation/open')
+        repeated = client.post('/api/unified-conversation/open')
+        page = opened.json()
+        assert opened.status_code == 200
+        assert repeated.json()['conversation_id'] == page['conversation_id']
+        assert page['conversation_id'] == database_module.UNIFIED_CONVERSATION_ID
+        assert [message['content'] for message in page['messages']] == [
+            f'架空の発言{index}' for index in range(10, 110)
+        ]
+        older = client.get('/api/unified-conversation/messages', params={'before': page['next_before']}).json()
+        assert [message['content'] for message in older['messages']] == [
+            f'架空の発言{index}' for index in range(10)
+        ]
+        assert older['next_before'] is None
+        assert client.get('/api/unified-conversation/messages', params={'before': 999999}).status_code == 404
+        response = client.post('/api/chat', json={'conversation_id': page['conversation_id'], 'content': '新しい発言'})
+        assert response.status_code == 200
+        assert [message['content'] for message in received[0]] == [
+            *(f'架空の発言{index}' for index in range(90, 110)), '新しい発言'
+        ]
+        with closing(database_module.open_database()) as connection:
+            assert connection.execute('SELECT count(*) FROM conversations').fetchone()[0] == 3
+            assert connection.execute(
+                'SELECT count(*) FROM messages WHERE conversation_id IN (?, ?)', conversation_ids,
+            ).fetchone()[0] == 110
+        assert client.get(f'/api/conversations/{conversation_ids[0]}/messages').status_code == 200
+        assert [message['content'] for message in client.post('/api/unified-conversation/open').json()['messages'][-2:]] == [
+            '新しい発言', '続きの返答',
+        ]
+
+
+def test_unified_conversation_recognizes_last_legacy_notice(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'unified-notice.sqlite3')
+    database_module.initialize_database()
+    legacy_id = str(uuid.uuid4())
+    timestamp = '2026-11-27T09:00:00+00:00'
+    with closing(database_module.open_database()) as connection:
+        connection.execute('INSERT INTO conversations VALUES (?, ?, ?, ?)', (legacy_id, '古い会話', timestamp, timestamp))
+        connection.execute(
+            'INSERT INTO schedule_notices VALUES (?, ?, ?, ?, ?, ?)',
+            ('notice', legacy_id, 'event', str(uuid.uuid4()), timestamp, timestamp),
+        )
+        connection.execute(
+            'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+            (legacy_id, 'assistant', '予定のお知らせ', timestamp),
+        )
+        connection.commit()
+    assert reminders_module.is_notice_reply(database_module.UNIFIED_CONVERSATION_ID)
+    assert '予定通知の対象' in reminders_module.reminder_context(database_module.UNIFIED_CONVERSATION_ID)
+    with closing(database_module.open_database()) as connection:
+        connection.execute(
+            'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+            (legacy_id, 'user', '新しい発言', '2026-11-27T09:01:00+00:00'),
+        )
+        connection.commit()
+    assert not reminders_module.is_notice_reply(database_module.UNIFIED_CONVERSATION_ID)
+
+
+def test_unified_history_pagination_keeps_equal_timestamp_messages(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'unified-ties.sqlite3')
+    with TestClient(norn_app.app) as client:
+        conversation_id = str(uuid.uuid4())
+        timestamp = '2026-11-27T09:00:00+00:00'
+        with closing(database_module.open_database()) as connection:
+            connection.execute('INSERT INTO conversations VALUES (?, ?, ?, ?)',
+                               (conversation_id, '会話', timestamp, timestamp))
+            connection.executemany(
+                'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+                [(conversation_id, 'user', f'項目{index}', timestamp) for index in range(5)],
+            )
+            connection.commit()
+        pages = []
+        cursor = None
+        while True:
+            params = {'limit': 2}
+            if cursor is not None:
+                params['before'] = cursor
+            page = client.get('/api/unified-conversation/messages', params=params).json()
+            pages[:0] = page['messages']
+            cursor = page['next_before']
+            if cursor is None:
+                break
+        assert [message['content'] for message in pages] == [f'項目{index}' for index in range(5)]
+        assert len({message['id'] for message in pages}) == 5
+
+
 def test_chat_requires_llm_configuration(monkeypatch, tmp_path):
     monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
     monkeypatch.setattr(chat_module, 'LLM_MODEL', '')

@@ -11,10 +11,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from database import get_conversation_messages, now_iso, open_database
+from database import UNIFIED_CONVERSATION_ID, get_conversation_messages, get_unified_conversation_messages, now_iso, open_database
 from events import SCHEDULE_TOOLS, execute_schedule_tool
 import memory
 import memory_files
@@ -995,6 +995,55 @@ async def memory_worker() -> None:
         await asyncio.sleep(MEMORY_EXTRACTION_INTERVAL.total_seconds())
 
 
+def _unified_messages_page(before: int | None, limit: int) -> dict[str, Any]:
+    with closing(open_database()) as connection:
+        parameters: tuple[Any, ...]
+        where = ''
+        if before is not None:
+            cursor = connection.execute(
+                'SELECT julianday(created_at) AS time, id FROM messages WHERE id = ?', (before,),
+            ).fetchone()
+            if cursor is None:
+                raise HTTPException(status_code=404, detail='会話履歴の位置が見つかりません。')
+            if cursor['time'] is None:
+                raise HTTPException(status_code=500, detail='会話履歴の日時が不正です。')
+            where = 'WHERE (julianday(created_at), id) < (?, ?)'
+            parameters = (cursor['time'], cursor['id'], limit + 1)
+        else:
+            parameters = (limit + 1,)
+        rows = connection.execute(
+            f'''SELECT id, role, content, created_at FROM messages {where}
+                ORDER BY julianday(created_at) DESC, id DESC LIMIT ?''',
+            parameters,
+        ).fetchall()
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    return {
+        'messages': [dict(row) for row in reversed(page)],
+        'next_before': page[-1]['id'] if has_more else None,
+    }
+
+
+@router.post('/api/unified-conversation/open')
+def open_unified_conversation() -> dict[str, Any]:
+    timestamp = now_iso()
+    with closing(open_database()) as connection:
+        connection.execute(
+            'INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+            (UNIFIED_CONVERSATION_ID, '会話', timestamp, timestamp),
+        )
+        connection.commit()
+    return {'conversation_id': UNIFIED_CONVERSATION_ID, **_unified_messages_page(None, 100)}
+
+
+@router.get('/api/unified-conversation/messages')
+def list_unified_messages(
+    before: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> dict[str, Any]:
+    return _unified_messages_page(before, limit)
+
+
 @router.get('/api/conversations')
 def list_conversations() -> list[dict[str, str]]:
     with closing(open_database()) as connection:
@@ -1063,7 +1112,10 @@ async def _handle_chat(request: ChatRequest) -> dict[str, Any]:
         if exists is None:
             raise HTTPException(status_code=404, detail='会話が見つかりません。')
 
-    history = get_conversation_messages(conversation_id) if request.conversation_id else []
+    if conversation_id == UNIFIED_CONVERSATION_ID:
+        history = get_unified_conversation_messages()
+    else:
+        history = get_conversation_messages(conversation_id) if request.conversation_id else []
     history.append({'role': 'user', 'content': content})
     due_goal_reviews = get_goals_due_for_review()
     review_context = format_goal_review_context(due_goal_reviews)

@@ -8,7 +8,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import now_iso, open_database
+from database import UNIFIED_CONVERSATION_ID, now_iso, open_database
 from events import LOCAL_TIMEZONE, event_datetime_iso, find_event_conflicts, query_events
 from settings import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, logger
 from llm_limits import check_llm_available, check_llm_response
@@ -178,6 +178,14 @@ def is_notice_reply(conversation_id: str | None) -> bool:
     if not conversation_id:
         return False
     with closing(open_database()) as connection:
+        if conversation_id == UNIFIED_CONVERSATION_ID:
+            return connection.execute(
+                '''SELECT 1 FROM messages m JOIN schedule_notices n
+                   ON n.conversation_id = m.conversation_id AND n.created_at = m.created_at
+                   WHERE m.role = 'assistant' AND m.id = (
+                       SELECT id FROM messages ORDER BY julianday(created_at) DESC, id DESC LIMIT 1
+                   ) LIMIT 1'''
+            ).fetchone() is not None
         return connection.execute(
             '''SELECT 1 FROM messages m JOIN schedule_notices n
                ON n.conversation_id = m.conversation_id AND n.created_at = m.created_at
@@ -191,10 +199,16 @@ def reminder_context(conversation_id: str | None) -> str:
     if not conversation_id:
         return ''
     with closing(open_database()) as connection:
-        rows = connection.execute(
-            'SELECT kind, item_id, end_at FROM schedule_notices WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 8',
-            (conversation_id,),
-        ).fetchall()
+        if conversation_id == UNIFIED_CONVERSATION_ID:
+            rows = connection.execute(
+                '''SELECT kind, item_id, end_at FROM schedule_notices
+                   ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 8'''
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                'SELECT kind, item_id, end_at FROM schedule_notices WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 8',
+                (conversation_id,),
+            ).fetchall()
     if not rows:
         return ''
     return '予定通知の対象（新しい順）: ' + str([dict(row) for row in rows]) + (
