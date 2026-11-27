@@ -52,7 +52,7 @@ def speech_configuration(environ=None, base=None):
     python = (
         resolve(env['NORN_TTS_PYTHON'])
         if env.get('NORN_TTS_PYTHON', '').strip()
-        else Path(sys.executable).resolve()
+        else Path(os.path.abspath(sys.executable))
     )
     config = resolve(env['NORN_TTS_CONFIG']) if env.get('NORN_TTS_CONFIG', '').strip() else model.parent / 'config.json'
     vectors = resolve(env['NORN_TTS_STYLE_VECTORS']) if env.get('NORN_TTS_STYLE_VECTORS', '').strip() else model.parent / 'style_vectors.npy'

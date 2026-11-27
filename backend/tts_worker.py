@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import hashlib
+import inspect
 import re
 import shutil
 import sys
@@ -54,6 +55,13 @@ def select_device(requested, torch_module):
     return requested
 
 
+def load_bert_model(bert_models, language, bert_path, device):
+    options = {'pretrained_model_name_or_path': str(bert_path)}
+    if 'device_map' in inspect.signature(bert_models.load_model).parameters:
+        return bert_models.load_model(language, device_map=device, **options)
+    return bert_models.load_model(language, **options).float().to(device)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('model', type=Path)
@@ -72,16 +80,20 @@ def main():
         import numpy as np
         import torch
         from scipy.io import wavfile
-        from style_bert_vits2.constants import Languages, DEFAULT_BERT_MODEL_PATHS
+        from style_bert_vits2 import constants
+        from style_bert_vits2.constants import Languages
         from style_bert_vits2.nlp import bert_models
         from style_bert_vits2.tts_model import TTSModel
 
         device = select_device(args.device, torch)
         started = time.perf_counter()
-        bert_source = args.bert_model.resolve() if args.bert_model else DEFAULT_BERT_MODEL_PATHS[Languages.JP]
+        default_paths = getattr(constants, 'DEFAULT_BERT_MODEL_PATHS', None)
+        if default_paths is None:
+            default_paths = constants.DEFAULT_BERT_TOKENIZER_PATHS
+        bert_source = args.bert_model.resolve() if args.bert_model else default_paths[Languages.JP]
         bert_models.load_tokenizer(Languages.JP, pretrained_model_name_or_path=str(bert_source))
         bert_path = prepare_bert_cache(bert_source, args.cache.resolve())
-        bert_models.load_model(Languages.JP, pretrained_model_name_or_path=str(bert_path), device_map=device)
+        load_bert_model(bert_models, Languages.JP, bert_path, device)
         model = TTSModel(
             model_path=model_path,
             config_path=args.config.resolve() if args.config else model_path.parent / 'config.json',

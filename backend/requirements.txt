@@ -13,4 +13,11 @@ python-dateutil>=2.9,<4
 jpholiday>=1.0.3,<2
 python-dotenv>=1.0,<2
 pytest>=8,<9
-style-bert-vits2>=2.5,<3
+style-bert-vits2==2.5.0
+numpy==1.26.4
+setuptools==80.10.2
+transformers==4.57.6
+torch==2.14.1
+pyopenjtalk-dict==0.3.4.dev2
+safetensors==0.8.0
+scipy==1.15.3

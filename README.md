@@ -102,6 +102,9 @@ TTSは任意機能です。無効の場合でもテキストによる会話や�
 
 音声モデルは `.safetensors` または `.pth` 形式に対応しています。
 モデルに対応する `config.json` と `style_vectors.npy` も用意してください。
+日本語BERTモデルとトークナイザーも用意し、音声モデルとともにNORN内の `models/` に配置できます。モデル類はGit管理対象外です。
+
+音声ワーカーにはバックエンドと同じPython環境と依存関係を使用します。CUDAを使用する場合は、GPUとドライバーに対応したPyTorchを用意してください。実行時はモデルの自動ダウンロードを行いません。
 
 ### 2. `.env`の設定
 
@@ -109,6 +112,7 @@ TTSは任意機能です。無効の場合でもテキストによる会話や�
 NORN_TTS_ENABLED=1
 
 NORN_TTS_MODEL=/path/to/voice/model.safetensors
+NORN_TTS_BERT_MODEL=/path/to/japanese-bert
 
 NORN_TTS_DEVICE=auto
 NORN_TTS_SPEAKER_ID=0
@@ -121,6 +125,8 @@ NORN_TTS_STYLE=Neutral
 |---|---|
 | `NORN_TTS_ENABLED` | TTSの有効・無効 |
 | `NORN_TTS_MODEL` | 使用する音声モデル |
+| `NORN_TTS_PYTHON` | 音声ワーカー用Pythonの上書き（省略時はバックエンドと同じ） |
+| `NORN_TTS_BERT_MODEL` | 日本語BERTモデルとトークナイザーのディレクトリ |
 | `NORN_TTS_DEVICE` | 推論デバイス（auto / cpu / cuda） |
 | `NORN_TTS_SPEAKER_ID` | 使用する話者ID |
 | `NORN_TTS_STYLE` | 使用する音声スタイル |
