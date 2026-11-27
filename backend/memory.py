@@ -1,15 +1,14 @@
 import array
 import math
 import re
-import sqlite3
 import threading
 import uuid
-from contextlib import closing
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
-from database import now_iso, open_database
+from database import now_iso
+import memory_files
 from settings import logger
 
 router = APIRouter()
@@ -33,7 +32,7 @@ MEMORY_TOOLS = [
         'function': {
             'name': 'save_memory',
             'description': (
-                'ユーザーが明示的に記憶を依頼した内容を保存する。通常会話の自動抽出には使わず、'
+                'ユーザーが明示的に記憶を依頼した内容を長期記憶に保存する。通常会話の自動抽出には使わず、'
                 '一時的な用事や些細な発言は保存しない。'
             ),
             'parameters': {
@@ -56,6 +55,7 @@ MEMORY_TOOLS = [
                 '昔の出来事、人、好み、ユーザーが以前話した内容を答える前に記憶を検索する。'
                 '日本語の言い換えはquery_variantsに最大4件含める。言い換えは検索意図と人物・場所・時期などの事実を変えない。'
                 '候補の類似度は一致の保証ではないため、返却された記憶と質問の事実が合うものだけ使う。'
+                '日次ノートは過去の記録であり、長期記憶を優先する。削除・訂正する対象は長期記憶に限定する。'
             ),
             'parameters': {
                 'type': 'object',
@@ -100,7 +100,7 @@ MEMORY_TOOLS = [
         'type': 'function',
         'function': {
             'name': 'forget_memory',
-            'description': 'ユーザーが忘れるよう頼んだ記憶を、検索結果から対象を特定して削除する。',
+            'description': 'ユーザーが忘れるよう頼んだ長期記憶を削除する。日次ノートは残ることを伝える。',
             'parameters': {
                 'type': 'object',
                 'properties': {'memory_id': {'type': 'string'}},
@@ -165,49 +165,12 @@ def save_memory_record(
     source_conversation_id: str | None = None,
 ) -> dict[str, Any]:
     category, content, source_type = _validate_memory(category, content, source_type)
-    vectors = embed_texts([f'{category}: {content}'])
     timestamp = now_iso()
-    with closing(open_database()) as connection:
-        existing = connection.execute(
-            'SELECT id FROM memories WHERE category = ? AND lower(content) = lower(?)',
-            (category, content),
-        ).fetchone()
-        if existing:
-            connection.execute(
-                '''
-                UPDATE memories SET content = ?, source_type = ?, source_conversation_id = ?, updated_at = ?
-                WHERE id = ?
-                ''',
-                (content, source_type, source_conversation_id, timestamp, existing['id']),
-            )
-            memory_id = existing['id']
-        else:
-            memory_id = str(uuid.uuid4())
-            connection.execute(
-                '''
-                INSERT INTO memories
-                    (id, category, content, source_type, source_conversation_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''',
-                (memory_id, category, content, source_type, source_conversation_id, timestamp, timestamp),
-            )
-        if vectors:
-            connection.execute(
-                '''
-                INSERT INTO memory_embeddings (memory_id, model_name, vector, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(memory_id) DO UPDATE SET
-                    model_name = excluded.model_name,
-                    vector = excluded.vector,
-                    updated_at = excluded.updated_at
-                ''',
-                (memory_id, EMBEDDING_MODEL, vectors[0], timestamp),
-            )
-        else:
-            connection.execute('DELETE FROM memory_embeddings WHERE memory_id = ?', (memory_id,))
-        connection.commit()
-        row = connection.execute('SELECT * FROM memories WHERE id = ?', (memory_id,)).fetchone()
-    return dict(row)
+    return memory_files.put_summary({
+        'id': str(uuid.uuid4()), 'category': category, 'content': content,
+        'source_type': source_type, 'source_conversation_id': source_conversation_id,
+        'created_at': timestamp, 'updated_at': timestamp,
+    })
 
 
 def _search_terms(value: str) -> set[str]:
@@ -236,55 +199,26 @@ def search_memory_records(
         raise ValueError('記憶のカテゴリが不正です。')
     bounded_limit = max(1, min(int(limit), 8))
     query_terms = [_search_terms(value.casefold()) for value in queries]
-    with closing(open_database()) as connection:
-        rows = connection.execute(
-            '''
-            SELECT memories.*, memory_embeddings.model_name AS embedding_model,
-                memory_embeddings.vector AS embedding_vector
-            FROM memories LEFT JOIN memory_embeddings ON memory_embeddings.memory_id = memories.id
-            WHERE (? IS NULL OR memories.category = ?)
-            ORDER BY memories.updated_at DESC
-            ''',
-            (category, category),
-        ).fetchall()
+    rows = [
+        {**record, 'storage': 'summary'}
+        for record in memory_files.summary_records()
+    ] + [
+        {**record, 'storage': 'daily'}
+        for record in memory_files.note_records()
+    ]
+    rows = [row for row in rows if category is None or row['category'] == category]
 
     if not rows:
         return []
 
     query_vectors = embed_texts(queries)
-    missing_rows = [
-        dict(row) for row in rows
-        if row['embedding_vector'] is None or row['embedding_model'] != EMBEDDING_MODEL
-    ]
     passage_vectors = embed_texts([
-        f"{item['category']}: {item['content']}" for item in missing_rows
+        f"{item['category']}: {item['content']}" for item in rows
     ])
-    generated_vectors = {
-        item['id']: vector for item, vector in zip(missing_rows, passage_vectors or [])
-    }
-    if generated_vectors:
-        timestamp = now_iso()
-        with closing(open_database()) as connection:
-            connection.executemany(
-                '''
-                INSERT INTO memory_embeddings (memory_id, model_name, vector, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(memory_id) DO UPDATE SET
-                    model_name = excluded.model_name,
-                    vector = excluded.vector,
-                    updated_at = excluded.updated_at
-                ''',
-                [(memory_id, EMBEDDING_MODEL, vector, timestamp)
-                 for memory_id, vector in generated_vectors.items()],
-            )
-            connection.commit()
-
     scored: list[tuple[float, str, dict[str, Any]]] = []
-    for row in rows:
+    for index, row in enumerate(rows):
         item = dict(row)
-        stored_vector = item.pop('embedding_vector')
-        item.pop('embedding_model')
-        memory_vector = generated_vectors.get(item['id'], stored_vector)
+        memory_vector = passage_vectors[index] if passage_vectors else None
         semantic_score = 0.0
         if memory_vector and query_vectors:
             semantic_score = max(cosine_similarity(vector, memory_vector) for vector in query_vectors)
@@ -325,35 +259,13 @@ def update_memory_record(
         memory_id = str(uuid.UUID(memory_id))
     except ValueError as error:
         raise ValueError('記憶IDが不正です。') from error
-    with closing(open_database()) as connection:
-        row = connection.execute('SELECT * FROM memories WHERE id = ?', (memory_id,)).fetchone()
-        if row is None:
-            raise ValueError('記憶が見つかりません。')
-        category = category or row['category']
-        source_type = source_type or 'explicit'
-        category, content, source_type = _validate_memory(category, content, source_type)
-        vectors = embed_texts([f'{category}: {content}'])
-        connection.execute(
-            'UPDATE memories SET category = ?, content = ?, source_type = ?, updated_at = ? WHERE id = ?',
-            (category, content, source_type, now_iso(), memory_id),
-        )
-        if vectors:
-            connection.execute(
-                '''
-                INSERT INTO memory_embeddings (memory_id, model_name, vector, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(memory_id) DO UPDATE SET
-                    model_name = excluded.model_name,
-                    vector = excluded.vector,
-                    updated_at = excluded.updated_at
-                ''',
-                (memory_id, EMBEDDING_MODEL, vectors[0], now_iso()),
-            )
-        else:
-            connection.execute('DELETE FROM memory_embeddings WHERE memory_id = ?', (memory_id,))
-        connection.commit()
-        updated = connection.execute('SELECT * FROM memories WHERE id = ?', (memory_id,)).fetchone()
-    return dict(updated)
+    row = next((record for record in memory_files.summary_records() if record['id'] == memory_id), None)
+    if row is None:
+        raise ValueError('長期記憶が見つかりません。日次ノートは変更されません。')
+    category, content, source_type = _validate_memory(category or row['category'], content, source_type or 'explicit')
+    return memory_files.put_summary({
+        'category': category, 'content': content, 'source_type': source_type, 'updated_at': now_iso(),
+    }, replace_id=memory_id)
 
 
 def forget_memory_record(memory_id: str) -> bool:
@@ -361,10 +273,7 @@ def forget_memory_record(memory_id: str) -> bool:
         memory_id = str(uuid.UUID(memory_id))
     except ValueError as error:
         raise ValueError('記憶IDが不正です。') from error
-    with closing(open_database()) as connection:
-        result = connection.execute('DELETE FROM memories WHERE id = ?', (memory_id,))
-        connection.commit()
-    return result.rowcount > 0
+    return memory_files.delete_summary(memory_id)
 
 
 def execute_memory_tool(
@@ -409,22 +318,19 @@ def execute_memory_tool(
             removed = forget_memory_record(arguments['memory_id'])
             return {
                 'ok': True,
-                'summary': '記憶を忘れました。' if removed else 'その記憶はすでにありません。',
+                'summary': '長期記憶から削除しました。日次ノートには残ります。' if removed else 'その長期記憶はありません。日次ノートは削除されません。',
             }
         return {'ok': False, 'error': '許可されていない記憶操作です。'}
     except ValueError as error:
         return {'ok': False, 'error': str(error)}
-    except sqlite3.Error:
-        return {'ok': False, 'error': '記憶を保存できませんでした。'}
+    except (OSError, RuntimeError) as error:
+        logger.error('Memory file operation failed: %s', type(error).__name__)
+        return {'ok': False, 'error': '記憶ファイルを操作できませんでした。'}
 
 
 @router.get('/api/memories')
 def list_memories(limit: int = Query(default=100, ge=1, le=500)) -> list[dict[str, Any]]:
-    with closing(open_database()) as connection:
-        rows = connection.execute(
-            'SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?', (limit,)
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return sorted(memory_files.summary_records(), key=lambda row: row['updated_at'], reverse=True)[:limit]
 
 
 @router.delete('/api/memories/{memory_id}', status_code=204)

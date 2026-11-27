@@ -4,6 +4,7 @@ from typing import Any
 
 import database
 import memory
+import memory_files
 from database import initialize_database
 
 MEMORIES = [
@@ -117,11 +118,13 @@ def evaluate_threshold(threshold: float, memory_ids: dict[str, str]) -> dict[str
 
 def evaluate() -> list[dict[str, Any]]:
     old_database_path = database.DB_PATH
+    old_memory_dir = memory_files.MEMORY_DIR
     old_threshold = memory.MIN_MEMORY_SIMILARITY
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix='norn-memory-eval-') as temp_dir:
             database.DB_PATH = Path(temp_dir) / 'evaluation.sqlite3'
+            memory_files.MEMORY_DIR = Path(temp_dir) / 'memory'
             initialize_database()
             memory_ids = {
                 key: memory.save_memory_record(category, content, 'explicit')['id']
@@ -131,6 +134,7 @@ def evaluate() -> list[dict[str, Any]]:
                 results.append(evaluate_threshold(threshold, memory_ids))
     finally:
         database.DB_PATH = old_database_path
+        memory_files.MEMORY_DIR = old_memory_dir
         memory.MIN_MEMORY_SIMILARITY = old_threshold
     return results
 

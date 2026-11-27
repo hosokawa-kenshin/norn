@@ -6,12 +6,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
-from chat import router as chat_router
+from chat import memory_worker, router as chat_router
 from database import initialize_database
 from events import router as events_router
 from execution import router as execution_router
 from google_calendar import router as google_calendar_router, sync_worker
 from memory import router as memory_router
+import memory_files
 from planning import router as planning_router
 from reminders import router as reminders_router
 from routines import router as routines_router
@@ -30,16 +31,25 @@ from work_calendar import router as work_calendar_router
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
+    memory_files.migrate_legacy_memories()
+    memory_files.ensure_summary()
+    memory_files.migrate_markdown_documents()
     tts.speech = SpeechService()
     tts.speech.start()
     sync_task = asyncio.create_task(sync_worker())
+    memory_task = asyncio.create_task(memory_worker())
     try:
         yield
     finally:
         tts.speech.close()
         sync_task.cancel()
+        memory_task.cancel()
         try:
             await sync_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await memory_task
         except asyncio.CancelledError:
             pass
 

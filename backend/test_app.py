@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import sqlite3
 import stat
@@ -20,6 +21,7 @@ import database as database_module
 import events as events_module
 import google_calendar as google_calendar_module
 import memory as memory_module
+import memory_files
 import planning as planning_module
 import settings as settings_module
 import tasks as tasks_module
@@ -39,6 +41,16 @@ from starlette.websockets import WebSocketDisconnect
 @pytest.fixture(autouse=True)
 def isolated_llm_limits(monkeypatch):
     monkeypatch.setattr(llm_limits_module, 'blocked_until', 0.0)
+
+
+@pytest.fixture(autouse=True)
+def isolated_memory_storage(monkeypatch, tmp_path):
+    monkeypatch.setattr(memory_files, 'MEMORY_DIR', tmp_path / 'memory')
+
+    async def idle_worker():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(norn_app, 'memory_worker', idle_worker)
 
 
 @pytest.fixture(autouse=True)
@@ -2571,12 +2583,11 @@ def test_memory_can_be_corrected_and_forgotten_without_a_gui(monkeypatch, tmp_pa
     assert corrected['memory']['content'] == '紅茶が好き。'
     assert corrected['memory']['source_type'] == 'explicit'
     assert len(listed) == 1
-    assert forgotten['summary'] == '記憶を忘れました。'
+    assert '日次ノートには残ります' in forgotten['summary']
     assert remaining == []
 
 
 def test_chat_automatically_extracts_memory_without_explicit_request(monkeypatch, tmp_path):
-    json_module = json
     chat_response = {'choices': [{'message': {'role': 'assistant', 'content': 'それは素敵な思い出だね。'}}]}
     request_payloads = []
     extraction_batches = []
@@ -2593,55 +2604,61 @@ def test_chat_automatically_extracts_memory_without_explicit_request(monkeypatch
 
         async def post(self, url, json, headers):
             request_payloads.append(json)
-            if json.get('response_format'):
-                batch = json_module.loads(json['messages'][1]['content'])
-                extraction_batches.append(batch)
-                memories = []
-                if len(extraction_batches) == 1:
-                    source = next(message for message in batch if message['role'] == 'user')
-                    memories.append({
-                        'category': 'episode',
-                        'content': '子どもの頃、祖母と青い風車を見に行った思い出がある。',
-                        'source_type': 'explicit',
-                        'source_conversation_id': source['conversation_id'],
-                    })
-                extraction_response = {
-                    'choices': [{'message': {'role': 'assistant', 'content': json_module.dumps({'memories': memories}, ensure_ascii=False)}}],
-                }
-                response = extraction_response
-            else:
-                response = chat_response
-            return SimpleNamespace(is_error=False, json=lambda: response)
+            return SimpleNamespace(is_error=False, json=lambda: chat_response)
+
+    async def memory_request(prompt, data):
+        if prompt == chat_module.MEMORY_EXTRACTION_PROMPT:
+            extraction_batches.append(data)
+            if len(extraction_batches) > 1:
+                return {'memories': []}
+            source = next(message for message in data if message['role'] == 'user')
+            return {'memories': [{
+                'category': 'episode',
+                'content': '子どもの頃、祖母と青い風車を見に行った思い出がある。',
+                'source_type': 'explicit',
+                'source_conversation_id': source['conversation_id'],
+                'source_message_id': source['id'],
+            }]}
+        source = data['daily_records'][0]
+        return {'operations': [{
+            'action': 'add', 'memory_id': None, 'source_id': source['id'],
+            'category': source['category'], 'content': source['content'], 'source_type': source['source_type'],
+        }]}
 
     monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
     monkeypatch.setattr(memory_module, 'embed_texts', fake_memory_embeddings)
     monkeypatch.setattr(chat_module, 'LLM_MODEL', 'test-model')
     monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
     with TestClient(norn_app.app) as client:
         first = client.post('/api/chat', json={
             'content': '小学生のころ祖母と青い風車を見に行ったのが、今でも好きな思い出なんだ。',
         })
         second = client.post('/api/chat', json={'content': '今日は別の話をしよう。'})
-        connection = database_module.open_database()
-        connection.execute(
-            'UPDATE memory_extraction_state SET last_attempted_at = ? WHERE id = 1',
-            ('2000-01-01T00:00:00+00:00',),
-        )
-        connection.commit()
-        connection.close()
+        assert client.get('/api/memories').json() == []
+        asyncio.run(chat_module.extract_due_memories())
         third = client.post('/api/chat', json={'content': '最近の出来事について話したい。'})
+        asyncio.run(chat_module.extract_due_memories())
         memories = client.get('/api/memories').json()
+        memory_files.put_daily('2026-11-27', {
+            'id': str(uuid.uuid4()), 'category': 'fact', 'content': '日次ノートだけの合言葉',
+            'source_type': 'explicit', 'source_conversation_id': None,
+            'created_at': database_module.now_iso(), 'updated_at': database_module.now_iso(),
+        })
+        fourth = client.post('/api/chat', json={'content': 'こんにちは。'})
 
-    assert first.status_code == second.status_code == third.status_code == 200
-    assert len([payload for payload in request_payloads if payload.get('response_format')]) == 2
+    assert first.status_code == second.status_code == third.status_code == fourth.status_code == 200
     assert len(extraction_batches) == 2
     batched_user_content = {
         message['content'] for message in extraction_batches[1] if message['role'] == 'user'
     }
-    assert {'今日は別の話をしよう。', '最近の出来事について話したい。'} <= batched_user_content
+    assert '最近の出来事について話したい。' in batched_user_content
     assert len(memories) == 1
     assert memories[0]['content'] == '子どもの頃、祖母と青い風車を見に行った思い出がある。'
     assert memories[0]['source_conversation_id'] == first.json()['conversation_id']
+    assert '青い風車' in request_payloads[-1]['messages'][0]['content']
+    assert '日次ノートだけの合言葉' not in request_payloads[-1]['messages'][0]['content']
+    assert '青い風車' in next(memory_files.MEMORY_DIR.glob('????-??-??.md')).read_text(encoding='utf-8')
 
 
 def test_memory_rejects_credentials(monkeypatch, tmp_path):
@@ -2661,7 +2678,7 @@ def test_memory_rejects_credentials(monkeypatch, tmp_path):
 
 def test_memory_change_requests_are_excluded_from_automatic_extraction():
     assert chat_module.MEMORY_CHANGE_PATTERN.search('この話は保存しないで。')
-    assert chat_module.MEMORY_CHANGE_PATTERN.search('祖父じゃなく叔父だよ。')
+    assert not chat_module.MEMORY_CHANGE_PATTERN.search('祖父じゃなく叔父だよ。')
     assert chat_module.MEMORY_CHANGE_PATTERN.search('このことは覚えておいて。')
     assert chat_module.MEMORY_NON_ASSERTION_PATTERN.search('祖父と青い風車に行った話、覚えてる？')
 
@@ -2687,14 +2704,42 @@ def test_memory_extraction_skips_questions_and_their_replies(monkeypatch, tmp_pa
         connection.close()
 
         batch = chat_module.claim_memory_extraction_batch()
-        connection = database_module.open_database()
-        state = connection.execute(
-            'SELECT last_processed_message_id FROM memory_extraction_state WHERE id = 1'
-        ).fetchone()
-        connection.close()
+        asyncio.run(chat_module._extract_memory_batch(*batch))
+        state = memory_files.read_state()
 
-    assert batch is None
+    assert batch == ([], 2)
     assert state['last_processed_message_id'] == 2
+
+
+def test_memory_worker_catches_up_after_excluded_batches(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'catchup.sqlite3')
+    monkeypatch.setattr(chat_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module, 'MEMORY_EXTRACTION_MAX_MESSAGES', 1)
+    database_module.initialize_database()
+    timestamp = database_module.now_iso()
+    with closing(database_module.open_database()) as connection:
+        connection.execute(
+            'INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+            ('catchup', 'test', timestamp, timestamp),
+        )
+        connection.executemany(
+            'INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)',
+            [('catchup', role, content, timestamp) for role, content in [
+                ('user', '覚えてる？'), ('assistant', '覚えているよ。'),
+                ('user', '祖父じゃなく叔父だよ。'),
+            ]],
+        )
+        connection.commit()
+    batches = []
+
+    async def memory_request(prompt, data):
+        batches.append(data)
+        return {'memories': []}
+
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
+    asyncio.run(chat_module.extract_due_memories())
+    assert [[message['content'] for message in batch] for batch in batches] == [['祖父じゃなく叔父だよ。']]
+    assert memory_files.read_state()['last_processed_message_id'] == 3
 
 
 def test_memory_search_matches_paraphrases_and_rejects_unrelated_queries(monkeypatch, tmp_path):
@@ -2747,6 +2792,351 @@ def test_memory_search_falls_back_to_lexical_matching(monkeypatch, tmp_path):
         results = memory_module.search_memory_records('祖母と温泉に行った')
 
     assert [memory['id'] for memory in results] == [saved['id']]
+
+
+def test_legacy_memory_migration_is_verified_and_retryable(monkeypatch, tmp_path):
+    database_path = tmp_path / 'legacy.sqlite3'
+    monkeypatch.setattr(database_module, 'DB_PATH', database_path)
+    database_module.initialize_database()
+    memory_id = str(uuid.uuid4())
+    with closing(database_module.open_database()) as connection:
+        connection.executescript('''
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY, category TEXT, content TEXT, source_type TEXT,
+                source_conversation_id TEXT, created_at TEXT, updated_at TEXT
+            );
+            CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, vector BLOB);
+            CREATE TABLE memory_extraction_state (id INTEGER PRIMARY KEY, last_processed_message_id INTEGER);
+            INSERT INTO memory_extraction_state VALUES (1, 42);
+        ''')
+        connection.execute(
+            'INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (memory_id, 'fact', '以前の記憶', 'explicit', 'thread', '2026-01-01', '2026-01-02'),
+        )
+        connection.execute('INSERT INTO memory_embeddings VALUES (?, ?)', (memory_id, b'vector'))
+        connection.commit()
+
+    original_write = memory_files._write
+
+    def fail_state(path, text, previous):
+        if path.name == '.state.json':
+            raise OSError('simulated failure')
+        return original_write(path, text, previous)
+
+    monkeypatch.setattr(memory_files, '_write', fail_state)
+    with pytest.raises(OSError):
+        memory_files.migrate_legacy_memories()
+    with closing(database_module.open_database()) as connection:
+        assert connection.execute('SELECT count(*) FROM memories').fetchone()[0] == 1
+        assert connection.execute('SELECT count(*) FROM memory_embeddings').fetchone()[0] == 1
+
+    monkeypatch.setattr(memory_files, '_write', original_write)
+    memory_files.migrate_legacy_memories()
+    memory_files.migrate_legacy_memories()
+    records = memory_files.summary_records()
+    assert len(records) == 1
+    assert records[0]['id'] == memory_id
+    assert records[0]['content'] == '以前の記憶'
+    assert records[0]['source_conversation_id'] == 'thread'
+    assert records[0]['created_at'] == '2026-01-01'
+    assert memory_files.read_state()['last_processed_message_id'] == 42
+    with closing(database_module.open_database()) as connection:
+        tables = {row['name'] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not {'memories', 'memory_embeddings', 'memory_extraction_state'} & tables
+    assert {'conversations', 'messages', 'events', 'tasks'} <= tables
+
+
+def test_legacy_memory_migration_rejects_conflicting_markdown(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'legacy-conflict.sqlite3')
+    database_module.initialize_database()
+    memory_id = str(uuid.uuid4())
+    with closing(database_module.open_database()) as connection:
+        connection.execute('''
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY, category TEXT, content TEXT, source_type TEXT,
+                source_conversation_id TEXT, created_at TEXT, updated_at TEXT
+            )
+        ''')
+        connection.execute('INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?)',
+                           (memory_id, 'fact', 'SQLite側', 'explicit', None, '2026-01-01', '2026-01-01'))
+        connection.commit()
+    memory_files.put_summary({
+        'id': memory_id, 'category': 'fact', 'content': 'Markdown側', 'source_type': 'explicit',
+        'source_conversation_id': None, 'created_at': '2026-01-01', 'updated_at': '2026-01-01',
+    })
+    with pytest.raises(ValueError, match='conflicts'):
+        memory_files.migrate_legacy_memories()
+    with closing(database_module.open_database()) as connection:
+        assert connection.execute('SELECT content FROM memories').fetchone()[0] == 'SQLite側'
+    assert memory_files.summary_records()[0]['content'] == 'Markdown側'
+
+
+def test_readable_memory_preserves_metadata_and_handles_manual_edits():
+    first = memory_module.save_memory_record('fact', 'カレンダーは青空。', 'explicit', 'source-a')
+    second = memory_module.save_memory_record('preference', '麦茶が好き。', 'explicit', 'source-b')
+    path = memory_files.MEMORY_DIR / 'MEMORY.md'
+    original = path.read_text(encoding='utf-8')
+    assert '## 基本情報' in original and '## 好み' in original
+    assert '<!-- norn:' not in original
+    assert 'source-a' not in original
+
+    path.write_text(original.replace('カレンダーは青空。', 'カレンダーは星空。'), encoding='utf-8')
+    records = {record['content']: record for record in memory_files.summary_records()}
+    assert records['カレンダーは星空。']['id'] != first['id']
+    assert records['カレンダーは星空。']['source_conversation_id'] is None
+    assert records['麦茶が好き。']['id'] == second['id']
+    assert records['麦茶が好き。']['source_conversation_id'] == 'source-b'
+    memory_module.update_memory_record(second['id'], '緑茶が好き。')
+    records = {record['content']: record for record in memory_files.summary_records()}
+    assert records['緑茶が好き。']['id'] == second['id']
+    assert records['カレンダーは星空。']['source_conversation_id'] is None
+    memory_module.update_memory_record(second['id'], '緑茶が好き。', category='fact')
+    text = path.read_text(encoding='utf-8')
+    assert text.index('- 緑茶が好き。') < text.index('## 好み')
+
+
+def test_markdown_migration_preserves_inline_metadata_and_plain_text():
+    memory_files.MEMORY_DIR.mkdir(parents=True)
+    record = {
+        'id': str(uuid.uuid4()), 'category': 'episode', 'source_type': 'explicit',
+        'source_conversation_id': 'source', 'created_at': '2026-01-01', 'updated_at': '2026-01-01',
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(record).encode()).decode().rstrip('=')
+    summary = memory_files.MEMORY_DIR / 'MEMORY.md'
+    summary.write_text(f'# 長期記憶\n手書きの記録\n- 以前の記録 <!-- norn:{encoded} -->\n', encoding='utf-8')
+    note = memory_files.MEMORY_DIR / '2026-11-02.md'
+    note.write_text(f'# 2026-11-02\n- 以前の記録 <!-- norn:{encoded} -->\n', encoding='utf-8')
+    memory_files.migrate_markdown_documents()
+    memory_files.migrate_markdown_documents()
+    assert summary.read_text(encoding='utf-8') == '# 長期記憶\n## 未分類\n- 手書きの記録\n- 以前の記録\n'
+    assert note.read_text(encoding='utf-8') == '# 2026-11-02\n- 以前の記録\n'
+    assert memory_files.summary_records()[1]['id'] == record['id']
+    assert memory_files.note_records()[0]['source_conversation_id'] == 'source'
+
+
+def test_markdown_migration_preserves_sections_and_processed_note_status():
+    memory_files.MEMORY_DIR.mkdir(parents=True)
+    summary = memory_files.MEMORY_DIR / 'MEMORY.md'
+    summary.write_text(
+        '# 長期記憶\nFacts\n基本の記録\nPreferences\n好みの記録\nCommitments\n予定の記録\n',
+        encoding='utf-8',
+    )
+    note = memory_files.MEMORY_DIR / '2026-11-02.md'
+    note.write_text('# 2026-11-02\n日次の記録\n', encoding='utf-8')
+    old_digest = memory_files._fingerprint(note.read_text(encoding='utf-8'))
+    memory_files.write_state({'last_processed_message_id': 3, 'processed_notes': {note.name: old_digest}})
+    memory_files.migrate_markdown_documents()
+    text = summary.read_text(encoding='utf-8')
+    assert '## 基本情報\n- 基本の記録' in text
+    assert '## 好み\n- 好みの記録' in text
+    assert '## 予定・管理\n- 予定の記録' in text
+    assert memory_files.changed_notes(memory_files.read_state()['processed_notes']) == []
+    assert [record['content'] for record in memory_files.summary_records()] == ['基本の記録', '好みの記録', '予定の記録']
+
+
+def test_identical_legacy_records_keep_their_ids_until_document_is_edited():
+    memory_files.MEMORY_DIR.mkdir(parents=True)
+    path = memory_files.MEMORY_DIR / 'MEMORY.md'
+    ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    lines = []
+    for memory_id in ids:
+        metadata = {'id': memory_id, 'category': 'fact', 'source_type': 'explicit',
+                    'source_conversation_id': memory_id, 'created_at': '', 'updated_at': ''}
+        encoded = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip('=')
+        lines.append(f'- 同じ内容 <!-- norn:{encoded} -->')
+    path.write_text('# 長期記憶\n' + '\n'.join(lines) + '\n', encoding='utf-8')
+    memory_files.migrate_markdown_documents()
+    assert [record['id'] for record in memory_files.summary_records()] == ids
+    path.write_text(path.read_text(encoding='utf-8') + '\n追加の記録\n', encoding='utf-8')
+    records = memory_files.summary_records()
+    assert not set(ids) & {record['id'] for record in records[:2]}
+    assert all(record['source_conversation_id'] is None for record in records[:2])
+
+
+def test_memory_metadata_write_is_recovered_after_interruption(monkeypatch):
+    saved = memory_module.save_memory_record('fact', '以前の名前。', 'explicit', 'source')
+    original_write = memory_files._write
+
+    def fail_metadata(path, text, previous):
+        if path.name == '.MEMORY.md.metadata.json':
+            raise OSError('simulated interruption')
+        return original_write(path, text, previous)
+
+    monkeypatch.setattr(memory_files, '_write', fail_metadata)
+    with pytest.raises(OSError):
+        memory_module.update_memory_record(saved['id'], '新しい名前。')
+    monkeypatch.setattr(memory_files, '_write', original_write)
+    records = memory_files.summary_records()
+    assert len(records) == 1
+    assert records[0]['content'] == '新しい名前。'
+    assert records[0]['id'] == saved['id']
+    assert records[0]['source_conversation_id'] == 'source'
+    assert not (memory_files.MEMORY_DIR / '.MEMORY.md.journal.json').exists()
+
+
+def test_note_migration_recovers_processing_state_after_interruption(monkeypatch):
+    memory_files.MEMORY_DIR.mkdir(parents=True)
+    note = memory_files.MEMORY_DIR / '2026-11-02.md'
+    note.write_text('# 2026-11-02\n日次の記録\n', encoding='utf-8')
+    digest = memory_files._fingerprint(note.read_text(encoding='utf-8'))
+    memory_files.write_state({'last_processed_message_id': 3, 'processed_notes': {note.name: digest}})
+    original_write = memory_files._write
+
+    def fail_state(path, text, previous):
+        if path.name == '.state.json':
+            raise OSError('simulated interruption')
+        return original_write(path, text, previous)
+
+    monkeypatch.setattr(memory_files, '_write', fail_state)
+    with pytest.raises(OSError):
+        memory_files.migrate_markdown_documents()
+    monkeypatch.setattr(memory_files, '_write', original_write)
+    memory_files.migrate_markdown_documents()
+    assert memory_files.changed_notes(memory_files.read_state()['processed_notes']) == []
+    assert len(memory_files.note_records()) == 1
+
+
+def test_memory_extraction_retries_partial_daily_write_without_duplicates(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'retry.sqlite3')
+    database_module.initialize_database()
+    timestamp = '2026-11-27T09:00:00+09:00'
+    message = {'id': 1, 'conversation_id': 'synthetic', 'role': 'user', 'content': '音楽が好き。', 'created_at': timestamp}
+
+    async def memory_request(prompt, data):
+        return {'memories': [{
+            'category': 'preference', 'content': '音楽が好き。', 'source_type': 'explicit',
+            'source_conversation_id': 'synthetic', 'source_message_id': 1,
+        }]}
+
+    original_put = memory_files.put_daily
+
+    def fail_after_write(date, record):
+        original_put(date, record)
+        raise OSError('simulated interruption')
+
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
+    monkeypatch.setattr(memory_files, 'put_daily', fail_after_write)
+    with pytest.raises(OSError):
+        asyncio.run(chat_module._extract_memory_batch([message], 1))
+    assert memory_files.read_state()['last_processed_message_id'] == 0
+    monkeypatch.setattr(memory_files, 'put_daily', original_put)
+    asyncio.run(chat_module._extract_memory_batch([message], 1))
+    assert len(memory_files.note_records()) == 1
+    assert memory_files.read_state()['last_processed_message_id'] == 1
+
+
+def test_daily_note_consolidation_updates_existing_memory(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'consolidation.sqlite3')
+    database_module.initialize_database()
+    saved = memory_module.save_memory_record('fact', 'カレンダー名は旧名。', 'explicit', 'old')
+    note = {
+        'id': str(uuid.uuid4()), 'category': 'fact', 'content': 'カレンダー名は音楽系。',
+        'source_type': 'explicit', 'source_conversation_id': 'new',
+        'created_at': '2026-11-27T09:00:00+09:00', 'updated_at': '2026-11-27T09:00:00+09:00',
+    }
+    memory_files.put_daily('2026-11-27', note)
+    calls = []
+
+    async def memory_request(prompt, data):
+        calls.append(data)
+        assert prompt == chat_module.MEMORY_CONSOLIDATION_PROMPT
+        return {'operations': [{
+            'action': 'update', 'memory_id': saved['id'], 'source_id': note['id'],
+            'category': 'fact', 'content': note['content'], 'source_type': 'explicit',
+        }]}
+
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
+    asyncio.run(chat_module.extract_due_memories())
+    asyncio.run(chat_module.extract_due_memories())
+    records = memory_files.summary_records()
+    assert len(calls) == 1
+    assert len(records) == 1
+    assert records[0]['id'] == saved['id']
+    assert records[0]['content'] == note['content']
+    assert records[0]['created_at'] == saved['created_at']
+    assert records[0]['source_conversation_id'] == 'new'
+    assert '旧名' not in memory_files.read_summary()
+
+
+def test_daily_note_consolidation_only_processes_new_or_edited_records(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'incremental.sqlite3')
+    monkeypatch.setattr(chat_module, 'LLM_MODEL', 'test-model')
+    database_module.initialize_database()
+    note = {
+        'id': str(uuid.uuid4()), 'category': 'fact', 'content': '整理済みの古い詳細。',
+        'source_type': 'explicit', 'source_conversation_id': None,
+        'created_at': '2026-11-27T09:00:00+09:00', 'updated_at': '2026-11-27T09:00:00+09:00',
+    }
+    memory_files.put_daily('2026-11-27', note)
+    calls = []
+
+    async def memory_request(prompt, data):
+        assert prompt == chat_module.MEMORY_CONSOLIDATION_PROMPT
+        calls.append(data)
+        return {'operations': []}
+
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
+    asyncio.run(chat_module.extract_due_memories())
+    new_note = {**note, 'id': str(uuid.uuid4()), 'content': '新しい出来事。'}
+    memory_files.put_daily('2026-11-27', new_note)
+    asyncio.run(chat_module.extract_due_memories())
+    assert [record['content'] for record in calls[1]['daily_records']] == ['新しい出来事。']
+    assert '整理済みの古い詳細。' not in calls[1]['daily_note']
+    path = memory_files.MEMORY_DIR / '2026-11-27.md'
+    path.write_text(path.read_text(encoding='utf-8').replace('整理済みの古い詳細。', '編集された詳細。'), encoding='utf-8')
+    asyncio.run(chat_module.extract_due_memories())
+    assert [record['content'] for record in calls[2]['daily_records']] == ['編集された詳細。']
+    assert '新しい出来事。' not in calls[2]['daily_note']
+
+
+def test_consolidation_deduplicates_against_result_after_deletions():
+    saved = memory_module.save_memory_record('fact', '同じ内容。', 'explicit')
+    replacement = {**saved, 'id': str(uuid.uuid4())}
+    memory_files.apply_summary_operations(memory_files.read_summary(), [
+        {'action': 'delete', 'memory_id': saved['id']},
+        {'action': 'add', 'record': replacement},
+        {'action': 'add', 'record': {**replacement, 'id': str(uuid.uuid4())}},
+    ])
+    assert [record['id'] for record in memory_files.summary_records()] == [replacement['id']]
+
+
+def test_consolidation_does_not_overwrite_concurrent_manual_edit(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'concurrent.sqlite3')
+    database_module.initialize_database()
+    saved = memory_module.save_memory_record('fact', '旧名。', 'explicit')
+    note = {
+        'id': str(uuid.uuid4()), 'category': 'fact', 'content': '新しい名前。',
+        'source_type': 'explicit', 'source_conversation_id': None,
+        'created_at': '2026-11-27T09:00:00+09:00', 'updated_at': '2026-11-27T09:00:00+09:00',
+    }
+    memory_files.put_daily('2026-11-27', note)
+
+    async def memory_request(prompt, data):
+        path = memory_files.MEMORY_DIR / 'MEMORY.md'
+        path.write_text(path.read_text(encoding='utf-8') + '\n手書きの追記\n', encoding='utf-8')
+        return {'operations': [{
+            'action': 'update', 'memory_id': saved['id'], 'source_id': note['id'],
+            'category': 'fact', 'content': note['content'], 'source_type': 'explicit',
+        }]}
+
+    monkeypatch.setattr(chat_module, '_memory_json_request', memory_request)
+    asyncio.run(chat_module.extract_due_memories())
+    assert '手書きの追記' in memory_files.read_summary()
+    assert memory_files.summary_records()[0]['content'] == '旧名。'
+    assert not memory_files.read_state().get('processed_notes')
+
+
+def test_forgetting_summary_preserves_searchable_daily_note(monkeypatch):
+    monkeypatch.setattr(memory_module, 'embed_texts', lambda texts: None)
+    saved = memory_module.save_memory_record('episode', '祖母と温泉に行った。', 'explicit')
+    note = {**saved, 'id': str(uuid.uuid4())}
+    memory_files.put_daily('2026-11-27', note)
+    assert memory_module.forget_memory_record(saved['id'])
+    results = memory_module.search_memory_records('祖母と温泉に行った')
+    assert len(results) == 1
+    assert results[0]['storage'] == 'daily'
+    assert results[0]['note_date'] == '2026-11-27'
+    assert memory_files.summary_records() == []
 
 
 def test_goals_projects_and_task_progress_api(monkeypatch, tmp_path):
