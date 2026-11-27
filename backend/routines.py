@@ -160,6 +160,21 @@ ROUTINE_TOOLS = [{
 }]
 
 
+def _routine_view(row: sqlite3.Row) -> dict[str, Any]:
+    routine = dict(row)
+    if 'tags' not in routine:
+        routine['tags'] = []
+        return routine
+    try:
+        tags = json.loads(routine['tags'])
+    except (TypeError, ValueError) as error:
+        raise ValueError('ルーティンのタグが不正なJSONです。') from error
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError('ルーティンのタグは文字列の配列である必要があります。')
+    routine['tags'] = tags
+    return routine
+
+
 @router.get('/api/routines')
 def list_routines(active: bool | None = None) -> list[dict[str, Any]]:
     query = 'SELECT * FROM routines'
@@ -169,7 +184,7 @@ def list_routines(active: bool | None = None) -> list[dict[str, Any]]:
         parameters = (int(active),)
     query += ' ORDER BY is_active DESC, priority DESC, title'
     with closing(open_database()) as connection:
-        return [dict(row) for row in connection.execute(query, parameters).fetchall()]
+        return [_routine_view(row) for row in connection.execute(query, parameters).fetchall()]
 
 
 @router.post('/api/routines', status_code=201)
@@ -191,8 +206,9 @@ def create_routine(payload: RoutineDefinitionPayload) -> dict[str, Any]:
                 payload.priority, int(payload.is_active), timestamp, timestamp,
             ),
         )
+        result = _routine_view(connection.execute('SELECT * FROM routines WHERE id = ?', (routine_id,)).fetchone())
         connection.commit()
-        return dict(connection.execute('SELECT * FROM routines WHERE id = ?', (routine_id,)).fetchone())
+        return result
 
 
 @router.put('/api/routines/{routine_id}')
@@ -222,8 +238,9 @@ def update_routine(routine_id: str, payload: RoutineDefinitionUpdate) -> dict[st
                 int(values['flexible']), values['priority'], int(values['is_active']), now_iso(), routine_id,
             ),
         )
+        result = _routine_view(connection.execute('SELECT * FROM routines WHERE id = ?', (routine_id,)).fetchone())
         connection.commit()
-        return dict(connection.execute('SELECT * FROM routines WHERE id = ?', (routine_id,)).fetchone())
+        return result
 
 
 @router.delete('/api/routines/{routine_id}', status_code=204)

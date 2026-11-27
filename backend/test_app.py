@@ -4035,10 +4035,46 @@ def test_routine_definitions_and_plans_are_persisted(monkeypatch, tmp_path):
 
     assert routine.status_code == 201
     assert routine.json()['flexible'] == 1
+    assert routine.json()['tags'] == []
     assert plan.status_code == 201
     assert plan.json()['target_count'] == 2
     assert overlapping_plan.status_code == 409
     assert [row['id'] for row in listed.json()] == [plan.json()['id']]
+
+
+def test_routine_responses_decode_existing_tags(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'routine-tags.sqlite3')
+    with TestClient(norn_app.app, raise_server_exceptions=False) as client:
+        with closing(database_module.open_database()) as connection:
+            connection.execute("ALTER TABLE routines ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
+            connection.commit()
+        created = client.post('/api/routines', json={
+            'title': '練習', 'duration_minutes': 30, 'target_count': 1, 'max_count': 1,
+        })
+        routine_id = created.json()['id']
+        with closing(database_module.open_database()) as connection:
+            connection.execute('UPDATE routines SET tags=? WHERE id=?', (json.dumps(['音楽', '練習']), routine_id))
+            connection.commit()
+        listed = client.get('/api/routines')
+        updated = client.put(f'/api/routines/{routine_id}', json={'title': '練習を続ける'})
+        with closing(database_module.open_database()) as connection:
+            connection.execute('UPDATE routines SET tags=? WHERE id=?', ('"invalid"', routine_id))
+            connection.commit()
+        invalid = client.get('/api/routines')
+        failed_update = client.put(f'/api/routines/{routine_id}', json={'title': '保存されない'})
+        with closing(database_module.open_database()) as connection:
+            title = connection.execute('SELECT title FROM routines WHERE id=?', (routine_id,)).fetchone()['title']
+            connection.execute('UPDATE routines SET tags=? WHERE id=?', ('not-json', routine_id))
+            connection.commit()
+        malformed = client.get('/api/routines')
+
+    assert created.json()['tags'] == []
+    assert listed.json()[0]['tags'] == ['音楽', '練習']
+    assert updated.json()['tags'] == ['音楽', '練習']
+    assert invalid.status_code == 500
+    assert malformed.status_code == 500
+    assert failed_update.status_code == 500
+    assert title == '練習を続ける'
 
 
 def test_routine_update_validates_and_deactivates(monkeypatch, tmp_path):
