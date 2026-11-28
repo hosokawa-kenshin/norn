@@ -298,9 +298,8 @@ def execute_task_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             if name == 'delete_task':
                 if set(arguments) != {'task_id'}:
                     raise ValueError('タスクIDのみ指定してください。')
-                removed_ids = task_allocation_ids(task_id)
                 title = delete_task_record(task_id)
-                return {'ok': True, 'removed_allocation_ids': removed_ids, 'summary': f'タスク「{title}」を削除しました。'}
+                return {'ok': True, 'summary': f'タスク「{title}」を削除しました。'}
 
             changes = set(arguments) - {'task_id'}
             allowed = {

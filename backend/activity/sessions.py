@@ -4,7 +4,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.activity import logs as execution
 from backend.core.database import database_transaction, now_iso, open_database
@@ -14,22 +14,13 @@ router = APIRouter()
 
 
 class WorkSessionStart(BaseModel):
-    task_id: str | None = None
-    routine_id: str | None = None
-    occurrence_id: str | None = None
-    schedule_id: str | None = None
+    model_config = ConfigDict(extra='forbid')
+    task_id: str
 
-    @model_validator(mode='after')
-    def validate_target(self):
-        if not (self.task_id or self.routine_id or self.occurrence_id):
-            raise ValueError('タスク・ルーティン・実施予定のいずれかを指定してください。')
-        for value in (self.task_id, self.routine_id, self.occurrence_id, self.schedule_id):
-            if value is not None:
-                try:
-                    uuid.UUID(value)
-                except ValueError as error:
-                    raise ValueError('関連IDが不正です。') from error
-        return self
+    @field_validator('task_id')
+    @classmethod
+    def validate_target(cls, value: str) -> str:
+        return str(uuid.UUID(value))
 
 
 class WorkSessionFinish(BaseModel):
@@ -77,28 +68,13 @@ def start_work_session(payload: WorkSessionStart) -> dict[str, Any]:
     with database_transaction() as connection:
         if connection.execute('SELECT id FROM work_sessions LIMIT 1').fetchone():
             raise HTTPException(status_code=409, detail='進行中の作業があります。先に終了してください。')
-        routine_id, schedule_id = payload.routine_id, payload.schedule_id
-        if payload.occurrence_id:
-            occurrence = connection.execute(
-                'SELECT routine_id, schedule_id FROM routine_occurrences WHERE id = ?', (payload.occurrence_id,),
-            ).fetchone()
-            if occurrence is None:
-                raise HTTPException(status_code=404, detail='関連するルーティン実施予定が見つかりません。')
-            routine_id = routine_id or occurrence['routine_id']
-            schedule_id = schedule_id or occurrence['schedule_id']
-        for table, record_id, message in (
-            ('tasks', payload.task_id, '関連するタスクが見つかりません。'),
-            ('routines', routine_id, '関連するルーティンが見つかりません。'),
-            ('events', schedule_id, '関連する予定が見つかりません。'),
-        ):
-            if record_id and not connection.execute(f'SELECT id FROM {table} WHERE id = ?', (record_id,)).fetchone():
-                raise HTTPException(status_code=404, detail=message)
+        if not connection.execute('SELECT id FROM tasks WHERE id = ? AND archived_at IS NULL', (payload.task_id,)).fetchone():
+            raise HTTPException(status_code=404, detail='関連するタスクが見つかりません。')
         session_id = str(uuid.uuid4())
         timestamp = datetime.now(LOCAL_TIMEZONE).isoformat(timespec='seconds')
         connection.execute(
-            '''INSERT INTO work_sessions (id, task_id, routine_id, occurrence_id, schedule_id, started_at, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)''',
-            (session_id, payload.task_id, routine_id, payload.occurrence_id, schedule_id, timestamp, now_iso()),
+            'INSERT INTO work_sessions (id, task_id, started_at, created_at) VALUES (?, ?, ?, ?)',
+            (session_id, payload.task_id, timestamp, now_iso()),
         )
         return _session_view(connection, connection.execute('SELECT * FROM work_sessions WHERE id = ?', (session_id,)).fetchone())
 

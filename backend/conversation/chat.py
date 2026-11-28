@@ -11,11 +11,8 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from backend.activity.tools import EXECUTION_TOOLS, execute_execution_tool
 from backend.conversation.action_replies import (
-    deterministic_action_reply,
     has_action_completion,
-    split_allocation_applied_reply,
 )
 from backend.conversation.automatic_tasks import prepare_automatic_tasks
 from backend.conversation.history import get_conversation_messages, get_unified_conversation_messages
@@ -34,17 +31,8 @@ from backend.planning.goals import (
     get_goals_due_for_review,
     mark_goals_reviewed,
 )
-from backend.planning.routine_planning import ROUTINE_PLAN_TOOLS, execute_routine_plan_tool
-from backend.planning.routines import ROUTINE_TOOLS, schedule_routine
-from backend.planning.task_tools import TASK_TOOLS, execute_task_tool
-from backend.schedule.actions import (
-    BATCH_TOOLS,
-    apply_schedule,
-    schedule_context,
-    schedule_week_plan,
-    verify_schedule_reply,
-)
-from backend.schedule.events import SCHEDULE_TOOLS, execute_schedule_tool
+from backend.planning.task_tools import TASK_TOOLS as ALL_TASK_TOOLS, execute_task_tool
+from backend.schedule.google_events import SCHEDULE_TOOLS, execute_schedule_tool
 from backend.schedule.reminders import (
     REMINDER_TOOLS,
     execute_reminder_tool,
@@ -52,6 +40,9 @@ from backend.schedule.reminders import (
     reminder_context,
 )
 
+TASK_TOOLS = [tool for tool in ALL_TASK_TOOLS if tool['function']['name'] in {
+    'list_tasks', 'create_task', 'update_task', 'complete_task', 'delete_task',
+}]
 
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
@@ -62,15 +53,11 @@ async def generate_action_reply(
     system_prompt: str,
     messages: list[dict[str, Any]],
     results: list[dict[str, Any]],
-    retry: bool = True,
     allow_deterministic: bool = True,
 ) -> str:
-    if allow_deterministic:
-        simple_reply = deterministic_action_reply(results)
-        if simple_reply is not None:
-            return simple_reply
+    if allow_deterministic and len(results) == 1 and results[0].get('ok') and results[0].get('summary'):
+        return results[0]['summary']
     check_llm_available()
-    system_prompt += schedule_context()
     payload = {
         'model': settings.LLM_MODEL,
         'temperature': 0.2,
@@ -78,10 +65,9 @@ async def generate_action_reply(
             {'role': 'system', 'content': system_prompt + (
                 '\n以下のサーバー実行結果だけを根拠に、利用者への最終返答を自然な日本語で生成してください。'
                 'ツールの再実行はできません。キャラクターの口調を保ち、結果の定型summaryを連結せず、短く一度だけ伝えてください。'
-                'タスク本体の保存と時間枠の確定を区別してください。割当が失敗した場合は、未割当であることと理由を必ず伝えてください。'
+                '操作が失敗した場合はその理由を伝え、反映したと述べないでください。'
                 '既に示された日時・所要時間は聞き直さず、不足している情報だけを尋ねてください。'
                 '候補は未確定として相談し、ユーザーの了承なく別時刻へ移動したと述べないでください。'
-                'state=appliedのresultsは承認なしで保存済みです。保存した日時と対象を説明してください。'
                 '\nサーバー実行結果:\n'
             ) + json.dumps(results, ensure_ascii=False)},
             *[message for message in messages if message['role'] in {'user', 'assistant'} and isinstance(message.get('content'), str)],
@@ -102,20 +88,9 @@ async def generate_action_reply(
             raise ValueError('Missing final reply')
         if has_action_completion(content) and not any(result.get('ok') and (result.get('summary') or result.get('task') or result.get('state') == 'applied') for result in results):
             raise ValueError('Completion without a successful operation')
-        schedule_results = any(result.get('tool') in {tool['function']['name'] for tool in [*SCHEDULE_TOOLS, *TASK_TOOLS, *REMINDER_TOOLS,         *BATCH_TOOLS, *ROUTINE_TOOLS, *ROUTINE_PLAN_TOOLS, *EXECUTION_TOOLS]}
-                               or result.get('task') or result.get('scheduling') or result.get('state') == 'applied' for result in results)
-        if schedule_results and not await verify_schedule_reply(content, results, has_action_completion(content)):
-            if retry:
-                return await generate_action_reply(system_prompt + '\n前の返答は保存状態と一致しませんでした。現在のDBと実行結果を優先し、未保存・失敗を明確に説明してください。', messages, results, retry=False)
-            raise ValueError('Reply does not match persisted schedule')
         return content.strip()
     except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as error:
         logger.warning('Action reply generation failed: %s', type(error).__name__)
-        failed_batches = [result for result in results if result.get('tool') in {'apply_schedule', 'schedule_routine', 'schedule_week_plan'} and not result.get('ok')]
-        saved_operations = any(result.get('ok') and (result.get('summary') or result.get('task') or result.get('event') or result.get('allocation')) for result in results)
-        if failed_batches and not saved_operations:
-            reason = str(failed_batches[-1].get('error', '対象や期間の情報を確認してください。'))[:400]
-            raise HTTPException(502, f'予定を保存できませんでした。変更は反映していません。理由: {reason}') from error
         raise HTTPException(502, 'Geminiによる結果の説明を生成できませんでした。操作を再送せず、予定・タスクの現在の状態を確認してください。') from error
 
 
@@ -126,7 +101,6 @@ async def generate_llm_reply(
     headers = {'Authorization': f'Bearer {LLM_API_KEY}'} if LLM_API_KEY else {}
     local_now = datetime.now(LOCAL_TIMEZONE).isoformat(timespec='minutes')
     system_prompt = build_system_prompt()
-    system_prompt += schedule_context()
     summary = await asyncio.to_thread(memory_files.read_summary)
     if summary:
         summary = re.sub(r' <!-- norn:[A-Za-z0-9_-]+ -->', '', summary)
@@ -144,10 +118,6 @@ async def generate_llm_reply(
         '\nサーバー側の自動タスク判定・実行結果（ユーザー発言ではありません）:\n'
         + json.dumps(automatic_results, ensure_ascii=False)
         + '\n成功した登録・更新は実行済みなので重複実行しないでください。保存結果を自然に短く伝え、失敗時や結果なしでは保存したと主張しないでください。'
-        'scheduling.stateがneeds_estimateなら所要時間を自然に質問してください。preferred_startがあればその希望は把握済みなので開始日時は聞き直さないでください。'
-        'scheduledなら実際の開始・終了時刻を短く伝え、再割当しないでください。'
-        'unavailableならタスクの保存と時間枠の未確定を区別して理由を伝え、alternativesがあれば候補を1〜2件提案してユーザーの選択を待ってください。この返答内で勝手に別枠を取ったり再試行したりしないでください。'
-        'deferredなら割当や質問を強制しないでください。'
     )
     llm_messages: list[dict[str, Any]] = [
         {'role': 'system', 'content': f'{system_prompt}\n現在日時（Asia/Tokyo）: {local_now}{automatic_context}\n{notice_context}'},
@@ -159,13 +129,11 @@ async def generate_llm_reply(
     seen_tool_calls: set[tuple[str, str]] = set()
     tool_results: list[dict[str, Any]] = list(automatic_results)
     ungrounded_replies = 0
-    schedule_turn = routine_turn or any(re.search(r'予定|スケジュール|タスク|作業枠|練習|食事|ご飯|割当|移動', message['content']) for message in messages[-8:] if message['role'] == 'user')
 
     for _ in range(8):
         check_llm_available()
-        available_tools = [*SCHEDULE_TOOLS, *TASK_TOOLS, *MEMORY_TOOLS, *GOAL_PROJECT_TOOLS, *REMINDER_TOOLS, *BATCH_TOOLS, *ROUTINE_TOOLS, *ROUTINE_PLAN_TOOLS, *EXECUTION_TOOLS]
-        if routine_turn:
-            available_tools = [tool for tool in available_tools if tool['function']['name'] in {'list_events', 'list_tasks', 'find_task_slots', 'plan_task_allocations', 'plan_week_allocations',             'apply_schedule', 'schedule_week_plan', 'schedule_routine', 'list_routine_plans', 'create_routine', 'plan_routine_week', 'reevaluate_routine_plan'}]
+        available_tools = [*SCHEDULE_TOOLS, *TASK_TOOLS, *MEMORY_TOOLS, *GOAL_PROJECT_TOOLS, *REMINDER_TOOLS]
+        available_names = {tool['function']['name'] for tool in available_tools}
         payload = {
             'model': settings.LLM_MODEL,
             'messages': llm_messages,
@@ -208,12 +176,7 @@ async def generate_llm_reply(
         if not tool_calls:
             content = assistant_message.get('content')
             if isinstance(content, str) and content.strip():
-                simple_reply = deterministic_action_reply(tool_results)
-                if simple_reply is not None:
-                    return simple_reply
                 unsupported = has_action_completion(content) and not completed_actions
-                if not unsupported and schedule_turn:
-                    unsupported = not await verify_schedule_reply(content, tool_results, has_action_completion(content))
                 if unsupported:
                     if ungrounded_replies:
                         return await generate_action_reply(llm_messages[0]['content'], messages, tool_results)
@@ -230,7 +193,6 @@ async def generate_llm_reply(
             'content': assistant_message.get('content'),
             'tool_calls': tool_calls,
         })
-        batch_tool_names = {(call.get('function') or {}).get('name', '') for call in tool_calls}
         for tool_call in tool_calls:
             function = tool_call.get('function') or {}
             name = function.get('name', '')
@@ -239,25 +201,19 @@ async def generate_llm_reply(
             call_key = (name, raw_arguments)
             arguments: dict[str, Any] = {}
             try:
-                routine_created = 'create_routine' in batch_tool_names or any(
-                    entry.get('tool') == 'create_routine' and entry.get('ok') for entry in tool_results
-                )
                 arguments = json.loads(raw_arguments)
                 if not isinstance(arguments, dict):
                     raise ValueError('ツール引数はオブジェクトである必要があります。')
                 mutating_tools = {
                     'create_event', 'update_event', 'delete_event',
                     'create_task', 'update_task', 'complete_task', 'delete_task',
-                    'schedule_task', 'unschedule_task',
                     'extend_schedule',
-                    'apply_schedule', 'schedule_week_plan',
-                    'schedule_routine', 'create_routine', 'plan_routine_week', 'reevaluate_routine_plan', 'record_execution',
                     'save_memory', 'update_memory', 'forget_memory',
                     'create_goal', 'update_goal', 'delete_goal',
                     'create_project', 'update_project', 'delete_project',
                 }
-                if name in {'schedule_routine', 'create_task'} and routine_created:
-                    result = {'ok': False, 'error': 'ルーティンを新規登録する依頼では、タスクを作らずschedule_routineも使いません。create_routineの結果だけで案内してください。'}
+                if name not in available_names:
+                    result = {'ok': False, 'error': '利用できないツールです。'}
                 elif name in mutating_tools and call_key in seen_tool_calls:
                     result = {'ok': False, 'error': '同じツール呼び出しを重複実行しませんでした。'}
                 else:
@@ -273,21 +229,11 @@ async def generate_llm_reply(
                     elif name in goal_project_tools:
                         result = await asyncio.to_thread(execute_goal_project_tool, name, arguments)
                     elif name == 'extend_schedule':
-                        result = execute_reminder_tool(arguments)
-                    elif name == 'apply_schedule':
-                        result = await asyncio.to_thread(apply_schedule, arguments)
-                    elif name == 'schedule_week_plan':
-                        result = await asyncio.to_thread(schedule_week_plan, arguments)
-                    elif name == 'schedule_routine':
-                        result = await asyncio.to_thread(schedule_routine, arguments, latest)
-                    elif name in {tool['function']['name'] for tool in EXECUTION_TOOLS}:
-                        result = await asyncio.to_thread(execute_execution_tool, name, arguments)
-                    elif name in {tool['function']['name'] for tool in ROUTINE_PLAN_TOOLS}:
-                        result = await asyncio.to_thread(execute_routine_plan_tool, name, arguments)
+                        result = await asyncio.to_thread(execute_reminder_tool, arguments)
                     elif name in task_tools:
                         result = execute_task_tool(name, arguments)
                     else:
-                        result = execute_schedule_tool(name, arguments)
+                        result = await asyncio.to_thread(execute_schedule_tool, name, arguments)
             except (json.JSONDecodeError, TypeError, ValueError) as error:
                 result = {'ok': False, 'error': f'ツール引数が不正です: {error}'}
 
@@ -304,20 +250,6 @@ async def generate_llm_reply(
                 'tool_call_id': call_id,
                 'content': json.dumps(result, ensure_ascii=False),
             })
-        batch_results = [result for result in tool_results if result.get('tool') in {'apply_schedule', 'schedule_week_plan', 'schedule_routine'}
-                         and result.get('ok') and result.get('state') in {'applied', 'needs_input', 'unchanged'}]
-        if batch_results:
-            latest_batch = batch_results[-1]
-            batch_children = {id(child) for batch in batch_results for child in batch.get('results') or []}
-            others = [result for result in tool_results if result.get('ok') and result.get('tool') not in {'apply_schedule', 'schedule_week_plan', 'schedule_routine'}
-                      and id(result) not in batch_children and (result.get('summary') or result.get('task'))]
-            removals = [result for result in others if result.get('tool') == 'unschedule_task']
-            others = [result for result in others if result not in removals]
-            if not others:
-                split_reply = split_allocation_applied_reply(latest_batch)
-                if split_reply is not None:
-                    return ('先に入っていた枠は解除して、' if removals else '') + split_reply
-            return await generate_action_reply(build_system_prompt() + schedule_context(), messages, [*removals, *others, latest_batch])
         if any(not result.get('ok') and result.get('error') == '同じツール呼び出しを重複実行しませんでした。' for result in tool_results):
             return await generate_action_reply(llm_messages[0]['content'], messages, tool_results)
 

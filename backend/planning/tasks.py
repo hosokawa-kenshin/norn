@@ -180,7 +180,7 @@ def query_tasks(
     due_before: datetime | None = None,
     project_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    conditions: list[str] = []
+    conditions: list[str] = ['tasks.archived_at IS NULL']
     parameters: list[str] = []
     if status is not None:
         conditions.append('tasks.status = ?')
@@ -193,16 +193,9 @@ def query_tasks(
         conditions.append('tasks.project_id = ?')
         parameters.append(project_id)
     query = '''
-        SELECT tasks.*, projects.title AS project_title,
-            (SELECT a.start_at FROM task_allocations a
-             WHERE a.task_id = tasks.id ORDER BY a.start_at LIMIT 1) AS scheduled_start,
-            (SELECT a.end_at FROM task_allocations a
-             WHERE a.task_id = tasks.id ORDER BY a.start_at LIMIT 1) AS scheduled_end,
-            task_occurrence_links.source_task_id AS routine_source_task_id,
-            task_occurrence_links.occurrence_date AS routine_date
+        SELECT tasks.*, projects.title AS project_title
         FROM tasks
         LEFT JOIN projects ON projects.id = tasks.project_id
-        LEFT JOIN task_occurrence_links ON task_occurrence_links.task_id = tasks.id
     '''
     if conditions:
         query += ' WHERE ' + ' AND '.join(conditions)
@@ -271,7 +264,7 @@ def create_task_record(payload: TaskPayload) -> dict[str, Any]:
 
 def update_task_record(task_id: str, payload: TaskUpdate) -> dict[str, Any]:
     with closing(open_database()) as connection:
-        row = connection.execute('SELECT * FROM tasks WHERE id = ?', (task_id,)).fetchone()
+        row = connection.execute('SELECT * FROM tasks WHERE id = ? AND archived_at IS NULL', (task_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail='タスクが見つかりません。')
         values: dict[str, Any] = dict(row)
@@ -291,10 +284,6 @@ def update_task_record(task_id: str, payload: TaskUpdate) -> dict[str, Any]:
             values['description'] = (values['description'] or '').strip()
         timestamp = now_iso()
         completed_at = timestamp if values['status'] == 'done' else None
-        if values['status'] in {'done', 'cancelled'}:
-            connection.execute('DELETE FROM task_allocations WHERE task_id = ?', (task_id,))
-        elif {'due_at', 'estimated_minutes'} & payload.model_fields_set:
-            connection.execute('DELETE FROM task_allocations WHERE task_id = ?', (task_id,))
         connection.execute(
             '''
             UPDATE tasks SET title = ?, project_id = ?, description = ?, due_at = ?, estimated_minutes = ?,
@@ -338,10 +327,12 @@ def task_allocation_ids(task_id: str) -> list[str]:
 
 def delete_task_record(task_id: str) -> str:
     with closing(open_database()) as connection:
-        row = connection.execute('SELECT title FROM tasks WHERE id = ?', (task_id,)).fetchone()
+        row = connection.execute('SELECT title FROM tasks WHERE id = ? AND archived_at IS NULL', (task_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail='タスクが見つかりません。')
-        connection.execute('DELETE FROM tasks WHERE id = ?', (task_id,))
+        timestamp = now_iso()
+        connection.execute('UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?', (timestamp, timestamp, task_id))
+        connection.execute('DELETE FROM task_dependencies WHERE task_id = ? OR depends_on_task_id = ?', (task_id, task_id))
         connection.commit()
     return row['title']
 

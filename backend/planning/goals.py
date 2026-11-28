@@ -531,7 +531,7 @@ def get_goals_due_for_review(now: datetime | None = None, limit: int = 8) -> lis
                 project['tasks'] = [dict(task) for task in connection.execute(
                     '''
                     SELECT title, status, due_at FROM tasks
-                    WHERE project_id = ? ORDER BY due_at IS NULL, due_at, created_at LIMIT 12
+                    WHERE project_id = ? AND archived_at IS NULL ORDER BY due_at IS NULL, due_at, created_at LIMIT 12
                     ''',
                     (project['id'],),
                 ).fetchall()]

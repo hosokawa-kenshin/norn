@@ -14,7 +14,6 @@ import {
   MicOff,
   Plus,
   Pencil,
-  Repeat,
   Send,
   Settings2,
   Sparkles,
@@ -24,10 +23,8 @@ import {
   Square,
 } from 'lucide-react'
 import GoalsView from './GoalsView'
-import RoutinesView from './RoutinesView'
 import ActualsView from './ActualsView'
 import TasksView from './TasksView'
-import WorkCalendarSettings from './WorkCalendarSettings'
 import useSpeech from './useSpeech'
 import useHandsFree, { type VoiceReplyTiming } from './useHandsFree'
 import WakeCalibrationDialog from './WakeCalibrationDialog'
@@ -39,7 +36,7 @@ type ApiStatus = {
   llm: { configured: boolean; model: string }
 }
 type VoiceState = 'idle' | 'recording' | 'transcribing'
-type AppView = 'chat' | 'schedule' | 'tasks' | 'routines' | 'actuals' | 'goals'
+type AppView = 'chat' | 'schedule' | 'tasks' | 'actuals' | 'goals'
 type CalendarMode = 'day' | 'week'
 type EventItem = {
   id: string
@@ -49,41 +46,15 @@ type EventItem = {
   end_at: string
   is_all_day: boolean
   recurrence: string[]
-  kind?: string
   series_id?: string | null
   occurrence_id?: string
-  series_title?: string
-  series_description?: string
-  series_start_at?: string
-  series_end_at?: string
-  series_is_all_day?: boolean
-  series_recurrence?: string[]
-}
-type CalendarConflict = {
-  event_id: string
-  title: string
-  local: { title: string; start_at: string; end_at: string; description: string; deleted?: boolean }
-  remote: { title?: string; start_at?: string; end_at?: string; description?: string; deleted?: boolean }
 }
 type GoogleCalendarStatus = {
   configured: boolean
   connected: boolean
   calendar_id: string
-  sync_interval_seconds: number
-  last_sync_at: string | null
-  last_error: string | null
-  conflicts: CalendarConflict[]
 }
 type GoogleCalendarChoice = { id: string; name: string; primary: boolean; time_zone: string }
-type TaskAllocation = {
-  id: string
-  task_id: string
-  title: string
-  start_at: string
-  end_at: string
-  estimated_minutes: number
-  status: string
-}
 type EventDraft = {
   title: string
   description: string
@@ -119,12 +90,15 @@ function formatLongDate(date: Date) {
 }
 
 function timeInputValue(value: string) {
-  const date = new Date(value)
-  return `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`
+  return value.slice(11, 16)
 }
 
 function formatEventTime(value: string) {
-  return new Intl.DateTimeFormat('ja-JP', { hour: '2-digit', minute: '2-digit' }).format(new Date(value))
+  return timeInputValue(value)
+}
+
+function tokyoDateKey(date: Date) {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date)
 }
 
 function createEventDraft(date: string): EventDraft {
@@ -191,7 +165,6 @@ export default function NornApp() {
   const [calendarMode, setCalendarMode] = useState<CalendarMode>('week')
   const [selectedDate, setSelectedDate] = useState(() => localDateKey(new Date()))
   const [events, setEvents] = useState<EventItem[]>([])
-  const [taskAllocations, setTaskAllocations] = useState<TaskAllocation[]>([])
   const [eventError, setEventError] = useState('')
   const [showEventEditor, setShowEventEditor] = useState(false)
   const [editingEventId, setEditingEventId] = useState<string | null>(null)
@@ -337,25 +310,26 @@ export default function NornApp() {
   useEffect(() => {
     if (view !== 'schedule') return
     const range = getDateRange(selectedDate, calendarMode)
-    const params = new URLSearchParams({ start: range.start.toISOString(), end: range.end.toISOString() })
+    const params = new URLSearchParams({
+      start: `${localDateKey(range.start)}T00:00:00+09:00`,
+      end: `${localDateKey(range.end)}T00:00:00+09:00`,
+    })
     let active = true
-    Promise.all([fetch(`/api/events?${params}`), fetch(`/api/task-allocations?${params}`)])
-      .then(async ([eventResponse, taskResponse]) => {
+    fetch(`/api/events?${params}`)
+      .then(async (eventResponse) => {
         if (!eventResponse.ok) throw new Error(await responseError(eventResponse))
-        if (!taskResponse.ok) throw new Error(await responseError(taskResponse))
-        return Promise.all([
-          eventResponse.json() as Promise<EventItem[]>,
-          taskResponse.json() as Promise<TaskAllocation[]>,
-        ])
+        return eventResponse.json() as Promise<EventItem[]>
       })
-      .then(([eventItems, allocations]) => {
+      .then((eventItems) => {
         if (!active) return
         setEvents(eventItems)
-        setTaskAllocations(allocations)
         setEventError('')
       })
       .catch((reason) => {
-        if (active) setEventError(reason instanceof Error ? reason.message : '予定を取得できませんでした。')
+        if (active) {
+          setEvents([])
+          setEventError(reason instanceof Error ? reason.message : '予定を取得できませんでした。')
+        }
       })
     return () => { active = false }
   }, [view, selectedDate, calendarMode, calendarRefresh])
@@ -579,17 +553,24 @@ export default function NornApp() {
     setShowEventEditor(true)
   }
 
-  function openEditEvent(event: EventItem) {
-    const startAt = event.series_start_at ?? event.start_at
-    const endAt = event.series_end_at ?? event.end_at
-    const isAllDay = event.series_is_all_day ?? event.is_all_day
-    const recurrence = event.series_recurrence ?? event.recurrence
-    const endDate = localDateKey(new Date(new Date(endAt).getTime() - (isAllDay ? 86400000 : 0)))
-    setEditingEventId(event.series_id ?? event.id)
+  async function openEditEvent(event: EventItem, entireSeries = false) {
+    if (entireSeries && event.series_id) {
+      try {
+        const response = await fetch(`/api/events/${encodeURIComponent(event.series_id)}`)
+        if (!response.ok) throw new Error(await responseError(response))
+        event = await response.json() as EventItem
+      } catch (reason) {
+        setEventError(reason instanceof Error ? reason.message : '繰り返し予定を取得できませんでした。')
+        return
+      }
+    }
+    const { start_at: startAt, end_at: endAt, is_all_day: isAllDay, recurrence } = event
+    const endDate = tokyoDateKey(new Date(new Date(endAt).getTime() - (isAllDay ? 86400000 : 0)))
+    setEditingEventId(event.id)
     setEventDraft({
-      title: event.series_title ?? event.title,
-      description: event.series_description ?? event.description,
-      date: localDateKey(new Date(startAt)),
+      title: event.title,
+      description: event.description,
+      date: startAt.slice(0, 10),
       endDate,
       startTime: timeInputValue(startAt),
       endTime: timeInputValue(endAt),
@@ -604,7 +585,7 @@ export default function NornApp() {
   async function saveEvent(formEvent: FormEvent<HTMLFormElement>) {
     formEvent.preventDefault()
     setEventError('')
-    if (eventDraft.isAllDay && eventDraft.endDate < eventDraft.date) {
+    if (eventDraft.endDate < eventDraft.date) {
       setEventError('終了日は開始日以降を指定してください。')
       return
     }
@@ -613,8 +594,8 @@ export default function NornApp() {
     const recurrence = repeat === 'CUSTOM'
       ? eventDraft.recurrence
       : repeat === 'NONE' ? [] : [`RRULE:FREQ=${repeat}${repeat === 'WEEKLY' ? `;BYDAY=${weeklyDay}` : ''}`]
-    const endDate = eventDraft.isAllDay ? nextLocalDate(eventDraft.endDate) : eventDraft.date
-    const response = await fetch(editingEventId ? `/api/events/${editingEventId}` : '/api/events', {
+    const endDate = eventDraft.isAllDay ? nextLocalDate(eventDraft.endDate) : eventDraft.endDate
+    const response = await fetch(editingEventId ? `/api/events/${encodeURIComponent(editingEventId)}` : '/api/events', {
       method: editingEventId ? 'PUT' : 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -640,10 +621,10 @@ export default function NornApp() {
     setShowEventEditor(false)
   }
 
-  async function deleteEvent(event: EventItem) {
-    const eventId = event.series_id ?? event.id
-    if (event.series_id && !window.confirm('この予定の繰り返しシリーズ全体を削除しますか？')) return
-    const response = await fetch(`/api/events/${eventId}`, { method: 'DELETE' }).catch(() => null)
+  async function deleteEvent(event: EventItem, entireSeries = false) {
+    const eventId = entireSeries ? event.series_id : event.id
+    if (!eventId || !window.confirm(entireSeries ? 'この予定の繰り返しシリーズ全体を削除しますか？' : 'この予定を削除しますか？')) return
+    const response = await fetch(`/api/events/${encodeURIComponent(eventId)}`, { method: 'DELETE' }).catch(() => null)
     if (!response) {
       setEventError('バックエンドに接続できません。')
       return
@@ -669,20 +650,6 @@ export default function NornApp() {
     }
   }
 
-  async function syncGoogleCalendar() {
-    setGoogleCalendarBusy(true)
-    setGoogleCalendarError('')
-    try {
-      const response = await fetch('/api/google-calendar/sync', { method: 'POST' })
-      if (!response.ok) throw new Error(await responseError(response))
-      setCalendarRefresh((current) => current + 1)
-    } catch (reason) {
-      setGoogleCalendarError(reason instanceof Error ? reason.message : '同期に失敗しました。')
-    } finally {
-      setGoogleCalendarBusy(false)
-    }
-  }
-
   async function selectGoogleCalendar(calendarId: string) {
     setGoogleCalendarBusy(true)
     setGoogleCalendarError('')
@@ -692,54 +659,16 @@ export default function NornApp() {
         body: JSON.stringify({ calendar_id: calendarId }),
       })
       if (!response.ok) throw new Error(await responseError(response))
+      setEvents([])
+      setShowEventEditor(false)
       setCalendarRefresh((current) => current + 1)
     } catch (reason) {
-      setGoogleCalendarError(reason instanceof Error ? reason.message : '同期先カレンダーを変更できません。')
+      setGoogleCalendarError(reason instanceof Error ? reason.message : 'カレンダーを変更できません。')
     } finally {
       setGoogleCalendarBusy(false)
     }
   }
 
-  async function resolveGoogleConflict(eventId: string, choice: 'local' | 'google') {
-    setGoogleCalendarBusy(true)
-    setGoogleCalendarError('')
-    try {
-      const response = await fetch(`/api/google-calendar/conflicts/${eventId}/resolve`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ choice }),
-      })
-      if (!response.ok) throw new Error(await responseError(response))
-      setCalendarRefresh((current) => current + 1)
-    } catch (reason) {
-      setGoogleCalendarError(reason instanceof Error ? reason.message : '競合を解決できません。')
-    } finally {
-      setGoogleCalendarBusy(false)
-    }
-  }
-
-  async function unscheduleTask(task: TaskAllocation) {
-    const response = await fetch(`/api/tasks/${task.task_id}/schedule`, { method: 'DELETE' }).catch(() => null)
-    if (!response) {
-      setEventError('バックエンドに接続できません。')
-      return
-    }
-    if (!response.ok) {
-      setEventError(await responseError(response))
-      return
-    }
-    setTaskAllocations((current) => current.filter((allocation) => allocation.task_id !== task.task_id))
-  }
-
-  function requestTaskSchedule(task: { title: string; estimated_minutes: number | null; due_at: string | null }) {
-    const estimate = task.estimated_minutes ? `見積時間は${task.estimated_minutes}分` : '見積時間は未設定'
-    const due = task.due_at ? `期限は${formatDate(task.due_at)}` : '期限は未設定'
-    setDraft(`「${task.title}」の作業時間を予定と重ならない空き枠に割り当ててください。${estimate}、${due}です。`)
-    setView('chat')
-  }
-
-  function requestWeekPlan() {
-    setDraft('今週の未完了タスクを優先度順に、休憩も入れて配置して。')
-    setView('chat')
-  }
 
   function moveCalendar(offset: number) {
     const date = new Date(`${selectedDate}T00:00:00`)
@@ -779,27 +708,26 @@ export default function NornApp() {
             <Activity size={15} className="status-activity" />
           </div>
             <button className="settings-link" type="button" onClick={() => setShowSettings(true)}>
-              <Settings2 size={16} /><span>設定</span>{!!googleCalendar?.conflicts.length && <span className="settings-conflict-count">{googleCalendar.conflicts.length}</span>}<ChevronRight size={15} />
+              <Settings2 size={16} /><span>設定</span><ChevronRight size={15} />
           </button>
         </div>
       </aside>
 
       <main className="main-panel">
         <header className="topbar">
-          <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'routines' ? 'ルーティン' : view === 'actuals' ? '実績' : '目標'}</h1></div>
+          <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'actuals' ? '実績' : '目標'}</h1></div>
           <div className="topbar-actions">
             <nav className="main-view-switch" aria-label="表示切替">
               <button className={view === 'chat' ? 'is-active' : ''} type="button" onClick={() => setView('chat')}><AudioLines size={15} />会話</button>
               <button className={view === 'schedule' ? 'is-active' : ''} type="button" onClick={() => setView('schedule')}><CalendarDays size={15} />予定</button>
               <button className={view === 'tasks' ? 'is-active' : ''} type="button" onClick={() => setView('tasks')}><ClipboardList size={15} />タスク</button>
-              <button className={view === 'routines' ? 'is-active' : ''} type="button" onClick={() => setView('routines')}><Repeat size={15} />ルーティン</button>
               <button className={view === 'actuals' ? 'is-active' : ''} type="button" onClick={() => setView('actuals')}><ClipboardCheck size={15} />実績</button>
               <button className={view === 'goals' ? 'is-active' : ''} type="button" onClick={() => setView('goals')}><Target size={15} />目標</button>
             </nav>
             <div className="topbar-state"><span className={`llm-dot ${status?.llm.configured ? 'is-ready' : ''}`} />
               <span>{status?.llm.configured ? 'AI接続済み' : 'AI未設定'}</span>
             </div>
-            <button className={`icon-button topbar-settings ${googleCalendar?.conflicts.length ? 'has-conflict' : ''}`} type="button" onClick={() => setShowSettings(true)} aria-label={googleCalendar?.conflicts.length ? '同期競合あり、設定' : '設定'} title={googleCalendar?.conflicts.length ? '同期競合があります' : '設定'}><Settings2 size={16} />{!!googleCalendar?.conflicts.length && <span className="settings-alert-dot" />}</button>
+            <button className="icon-button topbar-settings" type="button" onClick={() => setShowSettings(true)} aria-label="設定" title="設定"><Settings2 size={16} /></button>
           </div>
         </header>
 
@@ -875,39 +803,35 @@ export default function NornApp() {
             {calendarDays.map((day) => {
               const dayKey = localDateKey(day)
               const dayEvents = events.filter((event) => {
-                const startKey = localDateKey(new Date(event.start_at))
-                if (!event.is_all_day) return startKey === dayKey
-                const exclusiveEndKey = localDateKey(new Date(new Date(event.end_at).getTime() - 1))
+                const startKey = event.start_at.slice(0, 10)
+                const exclusiveEndKey = tokyoDateKey(new Date(new Date(event.end_at).getTime() - 1))
                 return startKey <= dayKey && exclusiveEndKey >= dayKey
               })
-              const dayTaskAllocations = taskAllocations.filter((task) => localDateKey(new Date(task.start_at)) === dayKey)
               return <section className="calendar-day" key={dayKey} aria-label={formatLongDate(day)}>
                 <header className="calendar-day-heading">
                   <div><span className="calendar-day-name">{new Intl.DateTimeFormat('ja-JP', { weekday: 'long' }).format(day)}</span><strong>{new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric' }).format(day)}</strong></div>
-                  <span className="event-count">{dayEvents.length}予定 / {dayTaskAllocations.length}タスク</span>
+                  <span className="event-count">{dayEvents.length}予定</span>
                 </header>
-                {dayEvents.length === 0 && dayTaskAllocations.length === 0 ? <p className="day-empty">予定なし</p> : <div className="event-list">
+                {dayEvents.length === 0 ? (!eventError && <p className="day-empty">予定なし</p>) : <div className="event-list">
                   {dayEvents.map((event) => <article className="event-row" key={event.occurrence_id ?? event.id}>
                     <div className="event-time"><strong>{event.is_all_day ? '終日' : formatEventTime(event.start_at)}</strong>{!event.is_all_day && <span>{formatEventTime(event.end_at)}</span>}</div>
                     <div className="event-color-mark" />
-                    <div className="event-content">{event.kind === 'routine_block' && <button className="task-slot-label routine-slot-link" type="button" onClick={() => setView('routines')} title="ルーティン画面を開く">ルーティン枠</button>}<h3>{event.title}</h3>{event.recurrence.length > 0 && <span className="event-repeat-label">繰り返し</span>}{event.description && <p>{event.description}</p>}</div>
+                    <div className="event-content"><h3>{event.title || '（タイトルなし）'}</h3>{(event.series_id || event.recurrence.length > 0) && <span className="event-repeat-label">繰り返し</span>}{event.description && <p>{event.description}</p>}</div>
                     <div className="event-controls">
-                      <button className="calendar-icon-button" type="button" onClick={() => openEditEvent(event)} aria-label={`${event.title}を編集`} title="編集"><Pencil size={15} /></button>
+                      <button className="calendar-icon-button" type="button" onClick={() => void openEditEvent(event)} aria-label={`${event.title}を編集`} title={event.series_id ? 'この回を編集' : '編集'}><Pencil size={15} /></button>
                       <button className="calendar-icon-button danger" type="button" onClick={() => void deleteEvent(event)} aria-label={`${event.title}を削除`} title="削除"><Trash2 size={15} /></button>
+                      {event.series_id && <>
+                        <button className="dialog-close" type="button" onClick={() => void openEditEvent(event, true)}>シリーズを編集</button>
+                        <button className="dialog-close" type="button" onClick={() => void deleteEvent(event, true)}>シリーズを削除</button>
+                      </>}
                     </div>
-                  </article>)}
-                  {dayTaskAllocations.map((task) => <article className="event-row task-allocation-row" key={task.id}>
-                    <div className="event-time"><strong>{formatEventTime(task.start_at)}</strong><span>{formatEventTime(task.end_at)}</span></div>
-                    <div className="event-color-mark task-allocation-mark" />
-                    <div className="event-content"><span className="task-slot-label">タスク枠</span><h3>{task.title}</h3><p>見積 {task.estimated_minutes}分</p></div>
-                    <div className="event-controls"><button className="calendar-icon-button danger" type="button" onClick={() => void unscheduleTask(task)} aria-label={`${task.title}の時間枠を解除`} title="時間枠を解除"><Trash2 size={15} /></button></div>
                   </article>)}
                 </div>}
               </section>
             })}
           </div>
-          {events.length === 0 && taskAllocations.length === 0 && !eventError && <div className="calendar-empty-note"><CalendarDays size={18} /><span>この期間に予定はありません</span></div>}
-        </section> : view === 'tasks' ? <TasksView onRequestSchedule={requestTaskSchedule} onRequestWeekPlan={requestWeekPlan} /> : view === 'routines' ? <RoutinesView /> : view === 'actuals' ? <ActualsView /> : (
+          {events.length === 0 && !eventError && <div className="calendar-empty-note"><CalendarDays size={18} /><span>この期間に予定はありません</span></div>}
+        </section> : view === 'tasks' ? <TasksView /> : view === 'actuals' ? <ActualsView /> : (
           <GoalsView onPlanProject={planProjectTasks} />
         )}
 
@@ -977,45 +901,26 @@ export default function NornApp() {
           <div className="setting-row"><span>音声認識</span><strong>ローカル / {status?.stt.model ?? '未接続'}</strong></div>
           <div className="setting-row"><span>LLM</span><strong>{status?.llm.configured ? status.llm.model : '未設定'}</strong></div>
           <p className="settings-help">LLMの接続先とAPIキーは、NORN直下の <code>.env</code> で設定します。キーはブラウザーへ送られません。</p>
-          <WorkCalendarSettings />
           <div className="calendar-settings-heading"><CalendarDays size={16} /><strong>Google Calendar</strong></div>
           <div className="setting-row"><span>接続状態</span><strong>{googleCalendar?.connected ? '接続済み' : googleCalendar?.configured ? '未接続' : '未設定'}</strong></div>
-          <div className="setting-row"><span>自動同期</span><strong>{googleCalendar ? `${googleCalendar.sync_interval_seconds / 60}分ごと` : '確認中'}</strong></div>
-          {googleCalendar?.last_sync_at && <p className="calendar-sync-time">最終同期 {formatDate(googleCalendar.last_sync_at)}</p>}
-          {googleCalendar?.last_error && <div className="error-banner" role="alert"><CircleAlert size={15} /><span>{googleCalendar.last_error}</span></div>}
           {googleCalendarError && <div className="error-banner" role="alert"><CircleAlert size={15} /><span>{googleCalendarError}</span></div>}
           {googleCalendar?.connected && googleCalendars.length > 0 && <>
-            <label className="event-field calendar-picker">同期するカレンダー
+            <label className="event-field calendar-picker">使用するカレンダー
               <select value={googleCalendar.calendar_id} disabled={googleCalendarBusy} onChange={(event) => void selectGoogleCalendar(event.target.value)}>
                 {googleCalendars.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.name}{calendar.primary ? '（メイン）' : ''}</option>)}
               </select>
             </label>
-            <p className="settings-help">選択した1つのカレンダーを双方向同期します。別のカレンダーへ切り替えても、以前同期した予定はNORNに残り、そのカレンダーを再選択すると同期を再開します。</p>
+            <p className="settings-help">選択したカレンダーを直接読み書きします。旧NORNの予定はGoogleに送信しません。</p>
           </>}
           {!googleCalendar?.configured && <p className="settings-help">NORNの <code>.env</code> にGoogle OAuth client ID/secretとredirect URIを設定してください。tokenはGit管理外のdataフォルダーに保存されます。</p>}
           <div className="calendar-connect-actions">
             {!googleCalendar?.connected
               ? <button className="dialog-close" type="button" onClick={() => void connectGoogleCalendar()} disabled={!googleCalendar?.configured || googleCalendarBusy}>{googleCalendarBusy ? '接続中…' : 'Googleに接続'}</button>
               : <>
-                <button className="dialog-close" type="button" onClick={() => void syncGoogleCalendar()} disabled={googleCalendarBusy}>{googleCalendarBusy ? '同期中…' : '今すぐ同期'}</button>
+                <button className="dialog-close" type="button" onClick={() => setCalendarRefresh((current) => current + 1)}>再読み込み</button>
                 <button className="calendar-reconnect-button" type="button" onClick={() => void connectGoogleCalendar()} disabled={googleCalendarBusy}>Googleの権限を更新 / 再接続</button>
               </>}
           </div>
-          {!!googleCalendar?.conflicts.length && <section className="calendar-conflicts" aria-label="同期の競合">
-            <h3>同期を保留中の予定 ({googleCalendar.conflicts.length})</h3>
-            <p>両側で変更された予定です。どちらを残すか選ぶまで自動同期を停止しています。</p>
-            {googleCalendar.conflicts.map((conflict) => <article className="calendar-conflict" key={conflict.event_id}>
-              <strong>{conflict.title}</strong>
-              <div className="conflict-values">
-                <div><span>NORN</span><p>{conflict.local.deleted ? 'NORN側で削除' : <>{conflict.local.title}<br />{formatDate(conflict.local.start_at)} - {formatDate(conflict.local.end_at)}<br />{conflict.local.description}</>}</p></div>
-                <div><span>Google</span><p>{conflict.remote.deleted ? 'Google側で削除' : <>{conflict.remote.title}<br />{conflict.remote.start_at ? formatDate(conflict.remote.start_at) : ''}{conflict.remote.end_at ? ` - ${formatDate(conflict.remote.end_at)}` : ''}<br />{conflict.remote.description}</>}</p></div>
-              </div>
-              <div className="conflict-actions">
-                <button type="button" onClick={() => void resolveGoogleConflict(conflict.event_id, 'local')} disabled={googleCalendarBusy}>NORNを採用</button>
-                <button type="button" onClick={() => void resolveGoogleConflict(conflict.event_id, 'google')} disabled={googleCalendarBusy}>Googleを採用</button>
-              </div>
-            </article>)}
-          </section>}
           <button className="dialog-close" type="button" onClick={() => setShowSettings(false)}>閉じる</button>
         </section>
       </div>}
@@ -1030,7 +935,7 @@ export default function NornApp() {
           {editingEventId && eventDraft.recurrence.length > 0 && <p className="event-series-note">変更は繰り返しシリーズ全体に適用されます。</p>}
           {eventError && <div className="error-banner" role="alert"><CircleAlert size={15} /><span>{eventError}</span></div>}
           <label className="event-field">予定名<input autoFocus required maxLength={120} value={eventDraft.title} onChange={(event) => setEventDraft({ ...eventDraft, title: event.target.value })} placeholder="例: 定例ミーティング" /></label>
-          <label className="event-field">日付<input required type="date" value={eventDraft.date} onChange={(event) => setEventDraft({ ...eventDraft, date: event.target.value, endDate: eventDraft.isAllDay ? event.target.value : eventDraft.endDate })} /></label>
+          <label className="event-field">開始日<input required type="date" value={eventDraft.date} onChange={(event) => setEventDraft({ ...eventDraft, date: event.target.value, endDate: eventDraft.endDate === eventDraft.date || eventDraft.endDate < event.target.value ? event.target.value : eventDraft.endDate })} /></label>
           <label className="event-toggle"><input type="checkbox" checked={eventDraft.isAllDay} onChange={(event) => setEventDraft({ ...eventDraft, isAllDay: event.target.checked, endDate: eventDraft.date })} />終日</label>
           {eventDraft.isAllDay
             ? <label className="event-field">終了日（含む）<input required type="date" min={eventDraft.date} value={eventDraft.endDate} onChange={(event) => setEventDraft({ ...eventDraft, endDate: event.target.value })} /></label>

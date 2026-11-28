@@ -448,27 +448,10 @@ def sync_calendar(service: Any | None = None, calendar_id: str | None = None) ->
 
 
 def google_calendar_status() -> dict[str, Any]:
-    calendar_id = selected_calendar_id()
-    with closing(open_database()) as connection:
-        state = connection.execute(
-            'SELECT last_sync_at, last_error FROM google_calendar_sync_state WHERE calendar_id = ?',
-            (calendar_id,),
-        ).fetchone()
-        conflicts = connection.execute(
-            "SELECT id, title, conflict_payload FROM events WHERE sync_status = 'conflict' ORDER BY updated_at",
-        ).fetchall()
-    connected = GOOGLE_TOKEN_PATH.exists()
     return {
         'configured': bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET),
-        'connected': connected,
-        'calendar_id': calendar_id,
-        'sync_interval_seconds': GOOGLE_SYNC_INTERVAL_SECONDS,
-        'last_sync_at': state['last_sync_at'] if state else None,
-        'last_error': state['last_error'] if state else None,
-        'conflicts': [
-            {'event_id': row['id'], 'title': row['title'], **json.loads(row['conflict_payload'])}
-            for row in conflicts
-        ],
+        'connected': GOOGLE_TOKEN_PATH.exists(),
+        'calendar_id': selected_calendar_id(),
     }
 
 
@@ -509,13 +492,8 @@ def select_google_calendar(calendar_id: str, service: Any | None = None) -> dict
                calendar_id = excluded.calendar_id, updated_at = excluded.updated_at''',
             (selected_id, now_iso()),
         )
-        connection.execute(
-            'INSERT OR IGNORE INTO google_calendar_sync_state (calendar_id, updated_at) VALUES (?, ?)',
-            (selected_id, now_iso()),
-        )
         connection.commit()
-    sync_result = sync_calendar(service, selected_id)
-    return {'calendar_id': selected_id, 'sync': sync_result}
+    return {'calendar_id': selected_id}
 
 
 def resolve_conflict(event_id: str, choice: str) -> dict[str, Any]:
@@ -616,30 +594,3 @@ def google_calendar_callback(state: str = Query(...), code: str = Query(...)) ->
         raise
     except Exception as error:
         raise HTTPException(status_code=400, detail=f'Google認証に失敗しました: {type(error).__name__}') from error
-
-
-@router.post('/api/google-calendar/sync')
-def run_google_calendar_sync() -> dict[str, Any]:
-    try:
-        return sync_calendar()
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f'Google Calendar同期に失敗しました: {type(error).__name__}') from error
-
-
-@router.post('/api/google-calendar/conflicts/{event_id}/resolve')
-def resolve_google_calendar_conflict(event_id: str, payload: ConflictResolution) -> dict[str, Any]:
-    return resolve_conflict(event_id, payload.choice)
-
-
-async def sync_worker() -> None:
-    while True:
-        await asyncio.sleep(GOOGLE_SYNC_INTERVAL_SECONDS)
-        if GOOGLE_TOKEN_PATH.exists():
-            try:
-                await asyncio.to_thread(sync_calendar)
-            except Exception:
-                from backend.core.settings import logger
-
-                logger.exception('Google Calendar sync failed')

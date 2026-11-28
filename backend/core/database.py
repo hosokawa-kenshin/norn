@@ -341,6 +341,7 @@ def initialize_database() -> None:
         task_migrations = {
             'project_id': 'TEXT REFERENCES projects(id) ON DELETE SET NULL',
             'remaining_minutes': 'INTEGER',
+            'archived_at': 'TEXT',
             'focus_level': 'INTEGER CHECK(focus_level BETWEEN 1 AND 5)',
             'preferred_period': 'TEXT',
             'splittable': 'INTEGER NOT NULL DEFAULT 1',

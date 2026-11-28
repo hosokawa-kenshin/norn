@@ -10,15 +10,13 @@ from backend.activity.sessions import router as work_sessions_router
 from backend.conversation.routes import router as chat_router
 from backend.core import settings
 from backend.core.database import initialize_database
-from backend.integrations.google_calendar import router as google_calendar_router, sync_worker
+from backend.integrations.google_calendar import router as google_calendar_router
 from backend.memory import storage as memory_files
 from backend.memory.consolidation import memory_worker
 from backend.memory.service import router as memory_router
 from backend.planning.goals import router as planning_router
-from backend.planning.routine_planning import router as routine_planning_router
-from backend.planning.routines import router as routines_router
 from backend.planning.task_routes import router as tasks_router
-from backend.schedule.events import router as events_router
+from backend.schedule.google_events import router as events_router
 from backend.schedule.reminders import router as reminders_router
 from backend.schedule.work_calendar import router as work_calendar_router
 from backend.voice import tts
@@ -36,18 +34,12 @@ async def lifespan(_: FastAPI):
     memory_files.migrate_markdown_documents()
     tts.speech = SpeechService()
     tts.speech.start()
-    sync_task = asyncio.create_task(sync_worker())
     memory_task = asyncio.create_task(memory_worker())
     try:
         yield
     finally:
         tts.speech.close()
-        sync_task.cancel()
         memory_task.cancel()
-        try:
-            await sync_task
-        except asyncio.CancelledError:
-            pass
         try:
             await memory_task
         except asyncio.CancelledError:
@@ -68,8 +60,6 @@ app.include_router(google_calendar_router)
 app.include_router(memory_router)
 app.include_router(planning_router)
 app.include_router(reminders_router)
-app.include_router(routines_router)
-app.include_router(routine_planning_router)
 app.include_router(work_sessions_router)
 app.include_router(work_calendar_router)
 app.include_router(tasks_router)

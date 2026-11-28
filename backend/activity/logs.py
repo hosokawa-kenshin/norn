@@ -107,6 +107,12 @@ def list_execution_logs(
 
 
 @router.post('/api/execution-logs', status_code=201)
+def post_task_execution_log(payload: ExecutionLogPayload) -> dict[str, Any]:
+    if not payload.task_id or any((payload.schedule_id, payload.routine_id, payload.occurrence_id)):
+        raise HTTPException(422, '新しい実績はタスクに対して記録してください。')
+    return create_execution_log(payload)
+
+
 def create_execution_log(payload: ExecutionLogPayload) -> dict[str, Any]:
     with closing(open_database()) as connection:
         schedule_id, routine_id = payload.schedule_id, payload.routine_id
