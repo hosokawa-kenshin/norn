@@ -36,6 +36,8 @@ export default function useSpeech() {
 
   useEffect(() => {
     const player = new Audio()
+    player.defaultPlaybackRate = 1.3
+    player.playbackRate = 1.3
     audio.current = player
     player.onended = () => setState('idle')
     player.onerror = () => { setState('failed'); setError('音声を再生できませんでした。') }
