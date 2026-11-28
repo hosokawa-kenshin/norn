@@ -14,12 +14,13 @@
 | [planning/](./planning/) | [task_routes.py](./planning/task_routes.py) がタスクAPI、[task_models.py](./planning/task_models.py) が入出力の検証、[tasks.py](./planning/tasks.py) がタスク・依存関係・作業枠の永続化、[task_allocation.py](./planning/task_allocation.py) が空き枠と配分案の計算、[task_tools.py](./planning/task_tools.py) がLLM向けのタスク操作。[goals.py](./planning/goals.py) は目標とプロジェクト、[routines.py](./planning/routines.py) はルーティン、[routine_planning.py](./planning/routine_planning.py) は実施枠の配置 |
 | [activity/](./activity/) | [logs.py](./activity/logs.py) が実績記録、[sessions.py](./activity/sessions.py) が作業セッションと集計、[tools.py](./activity/tools.py) がLLM向けの実績操作 |
 | [integrations/](./integrations/) | [google_calendar.py](./integrations/google_calendar.py) がGoogle OAuthと利用カレンダーの選択。[google_events.py](./schedule/google_events.py) がGoogle予定の直接読み書きと繰り返し予定の取得。旧同期は公開経路から切り離した |
-| [voice/](./voice/) | [stt.py](./voice/stt.py) が文字起こし、[tts.py](./voice/tts.py) が合成サービスと [tts_worker.py](./voice/tts_worker.py) の子プロセス管理、[wake.py](./voice/wake.py) がウェイクワードのAPI。個人プロファイルは [personal_wake.py](./voice/personal_wake.py)、録音の検証と変換は [calibration.py](./voice/calibration.py)、モデルの配置先は [wake_model.py](./voice/wake_model.py)、遅延の記録は [metrics.py](./voice/metrics.py) |
+| [voice/](./voice/) | [stt.py](./voice/stt.py) が文字起こし、[tts.py](./voice/tts.py) が合成サービスと [tts_worker.py](./voice/tts_worker.py) の子プロセス管理、[fillers.py](./voice/fillers.py) が事前生成する相づちのフレーズと音声キャッシュ、[wake.py](./voice/wake.py) がウェイクワードのAPI。個人プロファイルは [personal_wake.py](./voice/personal_wake.py)、録音の検証と変換は [calibration.py](./voice/calibration.py)、モデルの配置先は [wake_model.py](./voice/wake_model.py)、遅延の記録は [metrics.py](./voice/metrics.py) |
 | [tools/](./tools/) / [tests/](./tests/) | 開発・保守用CLIとテスト。`tools/` はLLM用の機能群ではなく、人が実行するコマンド |
 
 ## 主な処理の流れ
 
 - **会話:** `POST /api/chat` → 会話ルート → 会話サービス → 履歴と長期記憶を参照 → LLMと機能ツール → 会話をSQLiteへ保存。
+- **キャラクター:** [prompts.py](./conversation/prompts.py) が会話・通知の生成時にキャラクターファイルを読む。既定は `characters/active.json` でGit管理外。話し方を変更しても、相づちや一部の操作結果の定型文は別管理。
 - **タスクの時間配分:** タスクAPIまたは会話のタスクツール → 空き枠・配分を計算。保存を伴う操作はタスクの永続化処理が担当。
 - **長期記憶:** バックグラウンド処理が会話から日次ノートを生成し、要点を `MEMORY.md` に統合する。通常の会話では要約を参照し、日次ノートは必要時に検索する。
 - **音声遅延:** 計測値の記録は [metrics.py](./voice/metrics.py)、記録済みCSVの集計は [analyze_voice_latency.py](./tools/analyze_voice_latency.py)。この2つは別の責務で、集計CLIはサーバーから呼ばれない。
@@ -32,6 +33,7 @@
 .venv/bin/python -m pytest backend/tests
 .venv/bin/python -m backend.tools.analyze_voice_latency
 .venv/bin/python -m backend.tools.setup_voice_models
+.venv/bin/python -m backend.tools.prepare_fillers
 .venv/bin/python -m backend.tools.wake_calibration --self-test
 .venv/bin/python -m backend.tools.memory_eval
 ```

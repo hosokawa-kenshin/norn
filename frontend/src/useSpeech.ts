@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 
 type SpeechState = 'idle' | 'loading' | 'generating' | 'playing' | 'blocked' | 'failed'
 export type SpeechTiming = { ttsMs: number; playbackMs: number }
+const playbackRate = 1.1
 
 function waitForPlaybackEnd(player: HTMLAudioElement, signal: AbortSignal) {
   let finish = (_completed: boolean) => {}
@@ -28,28 +29,53 @@ export default function useSpeech() {
   const [enabled, setEnabled] = useState(() => localStorage.getItem('norn.speechEnabled') !== '0')
   const [state, setState] = useState<SpeechState>('idle')
   const [error, setError] = useState('')
+  const [fillerError, setFillerError] = useState('')
   const [hasAudio, setHasAudio] = useState(false)
   const audio = useRef<HTMLAudioElement | null>(null)
   const enabledRef = useRef(enabled)
   const request = useRef<AbortController | null>(null)
   const url = useRef<string | null>(null)
+  const fillerAudio = useRef<HTMLAudioElement | null>(null)
+  const fillerRequest = useRef<AbortController | null>(null)
+  const fillerUrl = useRef<string | null>(null)
 
   useEffect(() => {
     const player = new Audio()
-    player.defaultPlaybackRate = 1.3
-    player.playbackRate = 1.3
+    player.defaultPlaybackRate = playbackRate
+    player.playbackRate = playbackRate
     audio.current = player
+    const fillerPlayer = new Audio()
+    fillerPlayer.defaultPlaybackRate = playbackRate
+    fillerPlayer.playbackRate = playbackRate
+    fillerAudio.current = fillerPlayer
     player.onended = () => setState('idle')
     player.onerror = () => { setState('failed'); setError('音声を再生できませんでした。') }
     return () => {
       request.current?.abort()
+      fillerRequest.current?.abort()
       player.pause()
       player.removeAttribute('src')
+      fillerPlayer.pause()
+      fillerPlayer.removeAttribute('src')
       if (url.current) URL.revokeObjectURL(url.current)
+      if (fillerUrl.current) URL.revokeObjectURL(fillerUrl.current)
+      fillerAudio.current = null
     }
   }, [])
 
+  function stopFiller() {
+    if (!fillerRequest.current) return
+    fillerRequest.current.abort()
+    fillerRequest.current = null
+    fillerAudio.current?.pause()
+    fillerAudio.current?.removeAttribute('src')
+    if (fillerUrl.current) URL.revokeObjectURL(fillerUrl.current)
+    fillerUrl.current = null
+    setState((current) => current === 'playing' ? 'idle' : current)
+  }
+
   function stop() {
+    stopFiller()
     request.current?.abort()
     request.current = null
     audio.current?.pause()
@@ -57,12 +83,56 @@ export default function useSpeech() {
     setState('idle')
   }
 
+  async function speakFiller(signal: AbortSignal) {
+    if (!enabledRef.current || signal.aborted || !fillerAudio.current) return
+    stopFiller()
+    setFillerError('')
+    const controller = new AbortController()
+    fillerRequest.current = controller
+    const abort = () => controller.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) abort()
+    try {
+      const response = await fetch('/api/speech/filler', { signal: controller.signal })
+      if (!response.ok) {
+        const result = await response.json().catch(() => null)
+        throw new Error(result?.detail ?? '相づち音声を取得できませんでした。')
+      }
+      const blob = await response.blob()
+      if (controller.signal.aborted || !fillerAudio.current) return
+      const player = fillerAudio.current
+      fillerUrl.current = URL.createObjectURL(blob)
+      player.src = fillerUrl.current
+      const playbackEnd = waitForPlaybackEnd(player, controller.signal)
+      try {
+        await player.play()
+      } catch (reason) {
+        playbackEnd.cancel()
+        throw reason
+      }
+      if (controller.signal.aborted) return
+      setState('playing')
+      if (!await playbackEnd.promise && !controller.signal.aborted) {
+        throw new Error('相づち音声を再生できませんでした。')
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        setFillerError(reason instanceof DOMException && reason.name === 'NotAllowedError'
+          ? '相づち音声を再生できませんでした。画面を操作してからお試しください。'
+          : reason instanceof Error ? reason.message : '相づち音声を再生できませんでした。')
+      }
+    } finally {
+      signal.removeEventListener('abort', abort)
+      if (fillerRequest.current === controller) stopFiller()
+    }
+  }
+
   function toggle() {
     const next = !enabled
     localStorage.setItem('norn.speechEnabled', next ? '1' : '0')
     enabledRef.current = next
     setEnabled(next)
-    if (!next) stop()
+    if (!next) { stop(); setFillerError('') }
   }
 
   async function play() {
@@ -145,5 +215,5 @@ export default function useSpeech() {
     }
   }
 
-  return { enabled, state, error, hasAudio, toggle, stop, play, speak }
+  return { enabled, state, error, fillerError, hasAudio, toggle, stop, stopFiller, speakFiller, play, speak }
 }

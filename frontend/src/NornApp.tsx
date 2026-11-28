@@ -487,6 +487,7 @@ export default function NornApp() {
     setError('')
     setIsSending(true)
     const chatStartedAt = performance.now()
+    if (signal) void speech.speakFiller(signal)
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -523,6 +524,7 @@ export default function NornApp() {
       setError(reason instanceof Error ? reason.message : '応答を取得できませんでした。')
       return null
     } finally {
+      speech.stopFiller()
       setIsSending(false)
     }
   }
@@ -850,6 +852,7 @@ export default function NornApp() {
             <button className="icon-button" type="button" title="音声を停止" aria-label="音声を停止" disabled={!['loading', 'generating', 'playing'].includes(speech.state)} onClick={speech.stop}><Square size={16} /></button>
           </div>
           {speech.error && <div className="error-banner" role="alert"><CircleAlert size={16} /><span>{speech.error}</span></div>}
+          {speech.fillerError && <div className="error-banner" role="alert"><CircleAlert size={16} /><span>{speech.fillerError}</span></div>}
           {error && <div className="error-banner" role="alert"><CircleAlert size={16} /><span>{error}</span><button type="button" aria-label="エラーを閉じる" onClick={() => setError('')}>×</button></div>}
           {status && !status.llm.configured && <div className="setup-notice"><span>LLM接続が未設定です。設定から接続先を確認してください。</span><button type="button" onClick={() => setShowSettings(true)}>設定を見る</button></div>}
           <form className="composer" onSubmit={sendMessage}>

@@ -502,6 +502,88 @@ def test_missing_character_profile_uses_default_persona():
     assert chat_prompts.SYSTEM_PROMPT in prompt
 
 
+def test_character_profile_controls_speech_style():
+    settings_module.CHARACTER_PATH.write_text(
+        json.dumps({'名前': 'テスト', '話し方': '友人のようなため口'}, ensure_ascii=False), encoding='utf-8',
+    )
+    prompt = chat_prompts.build_system_prompt()
+    assert '友人のようなため口' in prompt
+    assert 'ため口は使わないでください' not in prompt
+    assert 'キャラクター設定の名前・口調・性格・会話スタイルで応答' in prompt
+
+
+def test_current_character_takes_priority_without_dropping_history(monkeypatch):
+    settings_module.CHARACTER_PATH.write_text(
+        json.dumps({'話し方': '丁寧な口調'}, ensure_ascii=False), encoding='utf-8',
+    )
+    payloads = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            payloads.append(json)
+            return SimpleNamespace(is_error=False, status_code=200, json=lambda: {
+                'choices': [{'message': {'content': 'こんにちは。'}}],
+            })
+
+    monkeypatch.setattr(settings_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    monkeypatch.setattr(chat_module.memory_files, 'read_summary', lambda: '以前の口調についての参考情報')
+    monkeypatch.setattr(chat_module, 'reminder_context', lambda _: '')
+    history = [
+        {'role': 'user', 'content': '昨日は晴れだったよ。'},
+        {'role': 'assistant', 'content': 'そうだったんだね。'},
+        {'role': 'user', 'content': '昨日の天気は？'},
+    ]
+    assert asyncio.run(chat_module.generate_llm_reply(history)) == 'こんにちは。'
+    messages = payloads[0]['messages']
+    assert messages[1:] == history
+    assert '丁寧な口調' in messages[0]['content']
+    assert '以前の口調についての参考情報' in messages[0]['content']
+    assert '現在のキャラクター設定と異なる場合は、現在の設定を優先' in messages[0]['content']
+
+
+def test_notice_generation_uses_character_speech_style(monkeypatch, mock_notice_generation):
+    payloads = []
+    settings_module.CHARACTER_PATH.write_text(
+        json.dumps({'話し方': 'テスト用の独自の口調'}, ensure_ascii=False), encoding='utf-8',
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json, headers):
+            payloads.append(json)
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {'choices': [{'message': {'content': '予定の開始時刻です。'}}]},
+            )
+
+    monkeypatch.setattr(reminders_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(reminders_module.httpx, 'Client', FakeClient)
+    item = {'title': '予定', 'kind': 'event', 'start_at': '2030-01-01T10:00:00+09:00',
+            'end_at': '2030-01-01T11:00:00+09:00'}
+    assert mock_notice_generation(item, 'start_at', None) == '予定の開始時刻です。'
+    assert 'テスト用の独自の口調' in payloads[0]['messages'][0]['content']
+    assert '上記のキャラクターの口調を保ち' in payloads[0]['messages'][0]['content']
+
+
 def test_wake_status_uses_japanese_norn(monkeypatch, tmp_path):
     monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
     monkeypatch.setattr(wake_module, 'model_available', lambda: True)
@@ -900,17 +982,20 @@ def test_character_profile_reloads_between_chat_requests(monkeypatch, tmp_path):
     monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
     monkeypatch.setattr(consolidation, 'extract_due_memories', no_op_memory_extraction)
     with TestClient(norn_app.app) as client:
-        for name in ['設定テスト一号', '設定テスト二号']:
+        for name, style in [('設定テスト一号', '丁寧な口調'), ('設定テスト二号', '元気な口調')]:
             settings_module.CHARACTER_PATH.write_text(
-                json.dumps({'名前': name, '話し方': '自然な口調'}, ensure_ascii=False), encoding='utf-8',
+                json.dumps({'名前': name, '話し方': style}, ensure_ascii=False), encoding='utf-8',
             )
             response = client.post('/api/chat', json={'content': 'こんにちは'})
             assert response.status_code == 200
     assert '設定テスト一号' in payloads[0]['messages'][0]['content']
     assert '設定テスト二号' in payloads[1]['messages'][0]['content']
     assert '設定テスト一号' not in payloads[1]['messages'][0]['content']
+    assert '丁寧な口調' in payloads[0]['messages'][0]['content']
+    assert '元気な口調' in payloads[1]['messages'][0]['content']
     for payload in payloads:
         assert chat_prompts.SYSTEM_PROMPT in payload['messages'][0]['content']
+        assert 'ため口は使わないでください' not in payload['messages'][0]['content']
         assert chat_prompts.DEFAULT_PERSONA not in payload['messages'][0]['content']
         assert payload['tools']
 

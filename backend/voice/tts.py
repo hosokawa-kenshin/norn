@@ -14,6 +14,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from backend.core import settings
+from backend.voice import fillers
 
 
 router = APIRouter()
@@ -189,6 +190,22 @@ speech = SpeechService()
 @router.get('/api/speech/status')
 def speech_status():
     return speech.state
+
+
+@router.get('/api/speech/filler')
+def filler_speech():
+    try:
+        directory = fillers.cache_directory(speech_configuration())
+        path = fillers.select_clip(directory)
+        if path is None:
+            raise HTTPException(status_code=503, detail='相づち音声が未準備です。準備コマンドを実行してください。')
+        audio = path.read_bytes()
+    except HTTPException:
+        raise
+    except (OSError, ValueError) as error:
+        settings.logger.warning('Filler audio could not be loaded: %s', type(error).__name__)
+        raise HTTPException(status_code=503, detail='相づち音声を読み込めません。') from error
+    return Response(audio, media_type='audio/wav', headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/api/speech')
