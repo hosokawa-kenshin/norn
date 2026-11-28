@@ -21,3 +21,4 @@ torch==2.14.1
 pyopenjtalk-dict==0.3.4.dev2
 safetensors==0.8.0
 scipy==1.15.3
+nvidia-cublas-cu12==12.9.3.13; sys_platform == "linux" and platform_machine == "x86_64"

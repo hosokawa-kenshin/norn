@@ -740,6 +740,98 @@ def test_transcribe_uses_sensitive_vad_only_for_hands_free(monkeypatch, tmp_path
     assert response.json() == {'text': '今日の予定は？', 'language': 'ja', 'duration': 1.2}
 
 
+def test_streaming_transcription_keeps_words_in_chunk_interval(monkeypatch, tmp_path):
+    import numpy as np
+    import faster_whisper.vad as whisper_vad
+
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
+    words = [
+        SimpleNamespace(start=0.1, end=0.3, word='前'),
+        SimpleNamespace(start=0.4, end=0.8, word='今日'),
+        SimpleNamespace(start=0.8, end=1.2, word='です'),
+        SimpleNamespace(start=1.3, end=1.5, word='後'),
+    ]
+
+    def transcribe(audio, **options):
+        assert options['word_timestamps'] is True
+        assert len(audio) == 32000
+        return [SimpleNamespace(words=words)], SimpleNamespace()
+
+    monkeypatch.setattr(voice_module, 'get_streaming_model', lambda: SimpleNamespace(transcribe=transcribe))
+    monkeypatch.setattr(whisper_vad, 'get_speech_timestamps', lambda samples, options: [{'start': 0, 'end': len(samples)}])
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/transcribe/chunk', headers={'origin': settings_module.NORN_FRONTEND_URL}, data={'start': '0.4', 'end': '1.2'},
+                               files={'audio': ('chunk.pcm', np.zeros(32000, dtype='<f4').tobytes(), 'application/octet-stream')})
+    assert response.status_code == 200
+    assert response.json() == {'text': '今日です'}
+
+
+def test_streaming_transcription_skips_chunk_without_speech_in_commit_interval(monkeypatch):
+    import faster_whisper.vad as whisper_vad
+    import numpy as np
+
+    monkeypatch.setattr(whisper_vad, 'get_speech_timestamps', lambda samples, options: [{'start': 0, 'end': 4000}])
+    monkeypatch.setattr(voice_module, 'get_streaming_model', lambda: pytest.fail('Silent tail must not be transcribed'))
+    assert voice_module.transcribe_chunk(np.zeros(16000, dtype=np.float32), 0.4, 1.0) == ''
+
+
+@pytest.mark.parametrize(('audio', 'start', 'end'), [
+    (b'', '0', '1'),
+    (b'abc', '0', '1'),
+    (struct.pack('<f', float('nan')), '0', '0.0000625'),
+    (struct.pack('<f', 2.0), '0', '0.0000625'),
+    (struct.pack('<f', 0.1), 'nan', '0.0000625'),
+    (struct.pack('<f', 0.1), '0', '2'),
+])
+def test_streaming_transcription_rejects_invalid_chunks(monkeypatch, tmp_path, audio, start, end):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/transcribe/chunk', headers={'origin': settings_module.NORN_FRONTEND_URL}, data={'start': start, 'end': end},
+                               files={'audio': ('chunk.pcm', audio, 'application/octet-stream')})
+    assert response.status_code == 400
+
+
+def test_streaming_transcription_rejects_foreign_origin(monkeypatch, tmp_path):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/transcribe/prepare', headers={'origin': 'https://example.invalid'})
+        chunk = client.post('/api/transcribe/chunk', headers={'origin': 'https://example.invalid'},
+                            data={'start': '0', 'end': '1'},
+                            files={'audio': ('chunk.pcm', b'fake', 'application/octet-stream')})
+    assert response.status_code == 403
+    assert chunk.status_code == 403
+
+
+def test_streaming_status_uses_batch_recognition_without_gpu(monkeypatch):
+    import ctranslate2
+
+    monkeypatch.setattr(ctranslate2, 'get_cuda_device_count', lambda: 0)
+    monkeypatch.setattr(voice_module, 'cuda_library_paths', lambda: pytest.fail('No GPU libraries needed without GPU'))
+    assert voice_module.streaming_status() == {'enabled': False}
+
+
+def test_streaming_status_reports_missing_gpu_library(monkeypatch):
+    import ctranslate2
+
+    monkeypatch.setattr(ctranslate2, 'get_cuda_device_count', lambda: 1)
+
+    def missing():
+        raise RuntimeError('GPU音声認識に必要なライブラリがありません。')
+
+    monkeypatch.setattr(voice_module, 'cuda_library_paths', missing)
+    with pytest.raises(voice_module.HTTPException) as error:
+        voice_module.streaming_status()
+    assert error.value.status_code == 503
+
+
+def test_streaming_status_enables_gpu_when_libraries_are_available(monkeypatch):
+    import ctranslate2
+
+    monkeypatch.setattr(ctranslate2, 'get_cuda_device_count', lambda: 1)
+    monkeypatch.setattr(voice_module, 'cuda_library_paths', lambda: [])
+    assert voice_module.streaming_status() == {'enabled': True}
+
+
 @pytest.mark.parametrize('matched', [True, False])
 def test_personal_wake_result_combines_with_standard_detector(monkeypatch, matched):
     detector = object.__new__(wake_module.KeywordDetector)
