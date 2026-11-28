@@ -702,6 +702,44 @@ def test_wake_requires_complete_confident_nee_norn_phrase(monkeypatch, words, ex
     assert detector.predict(struct.pack('<f', 0.1)) is expected
 
 
+@pytest.mark.parametrize('matches', [True, False])
+def test_personal_wake_checks_template_after_270_ms_of_silence(monkeypatch, matches):
+    from backend.voice.personal_wake import PersonalWakeDetector
+
+    detector = object.__new__(PersonalWakeDetector)
+    detector.reset()
+    speech = struct.pack('<h', 300) * 480
+    silence = bytes(960)
+    detector.vad = SimpleNamespace(is_speech=lambda frame, rate: frame == speech)
+    scored = []
+
+    def score(audio):
+        scored.append(len(audio))
+        return matches
+
+    monkeypatch.setattr(detector, 'matches', score)
+    assert detector.predict(speech * 20 + silence * 8) is False
+    assert not scored
+    assert detector.predict(silence) is matches
+    assert scored == [480 * 29]
+
+
+@pytest.mark.parametrize(('fields', 'expected_vad'), [({}, None), ({'hands_free': 'true'}, {'threshold': 0.35})])
+def test_transcribe_uses_sensitive_vad_only_for_hands_free(monkeypatch, tmp_path, fields, expected_vad):
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'norn.sqlite3')
+
+    def transcribe(path, **options):
+        assert options['vad_filter'] is True
+        assert options['vad_parameters'] == expected_vad
+        return [SimpleNamespace(text='今日の予定は？')], SimpleNamespace(language='ja', duration=1.2)
+
+    monkeypatch.setattr(voice_module, 'get_transcription_model', lambda: SimpleNamespace(transcribe=transcribe))
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/transcribe', data=fields, files={'audio': ('speech.wav', b'fake-wav', 'audio/wav')})
+    assert response.status_code == 200
+    assert response.json() == {'text': '今日の予定は？', 'language': 'ja', 'duration': 1.2}
+
+
 @pytest.mark.parametrize('matched', [True, False])
 def test_personal_wake_result_combines_with_standard_detector(monkeypatch, matched):
     detector = object.__new__(wake_module.KeywordDetector)

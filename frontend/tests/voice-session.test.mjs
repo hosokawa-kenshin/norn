@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { UtteranceBuffer, VoiceSession, isConversationEnd, stripWakePhrase } from '../src/voiceSession.ts'
 
-test('waiting audio is never sent as an utterance', () => {
+test('waiting audio is discarded even when speech is already in progress at wake', () => {
 	const buffer = new UtteranceBuffer()
 	buffer.push(new Float32Array([0.9]), false)
 	buffer.begin()
@@ -12,9 +12,11 @@ test('waiting audio is never sent as an utterance', () => {
 
 test('active preroll and utterance length are bounded', () => {
 	const buffer = new UtteranceBuffer()
-	for (let index = 0; index < 30; index++) buffer.push(new Float32Array([index]), true)
+	for (let index = 0; index < 30; index++) buffer.push(new Float32Array(320).fill(index), true)
 	buffer.begin()
-	assert.equal(buffer.take().length, 20)
+	const audio = buffer.take()
+	assert.equal(audio.length, 6400)
+	assert.equal(audio[0], 10)
 	buffer.begin()
 	buffer.push(new Float32Array(16000 * 30), true)
 	assert.equal(buffer.push(new Float32Array(1), true), false)

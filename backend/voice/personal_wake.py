@@ -90,7 +90,7 @@ class PersonalWakeDetector:
         self.reset()
 
     def reset(self):
-        self.vad = webrtcvad.Vad(2)
+        self.vad = webrtcvad.Vad(1)
         self.pending = bytearray()
         self.preroll = deque(maxlen=5)
         self.frames = []
@@ -119,7 +119,7 @@ class PersonalWakeDetector:
             if len(self.frames) > 80:
                 self.overlong = True
                 self.frames = self.frames[-20:]
-            if self.silence >= 12:
+            if self.silence >= 9:
                 audio = np.frombuffer(b''.join(self.frames), dtype='<i2').astype(np.float32) / 32768
                 accepted = not self.overlong and self.matches(audio)
                 self.frames = []

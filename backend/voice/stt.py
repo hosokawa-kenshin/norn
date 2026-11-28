@@ -3,7 +3,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from backend.core.settings import MAX_AUDIO_BYTES, STT_COMPUTE_TYPE, STT_DEVICE, STT_MODEL_NAME, logger
@@ -32,20 +32,21 @@ def get_transcription_model() -> Any:
     return transcription_model
 
 
-def transcribe_file(path: Path) -> dict[str, Any]:
+def transcribe_file(path: Path, hands_free: bool = False) -> dict[str, Any]:
     model = get_transcription_model()
     segments, info = model.transcribe(
         str(path),
         language='ja',
         beam_size=5,
         vad_filter=True,
+        vad_parameters={'threshold': 0.35} if hands_free else None,
     )
     text = ''.join(segment.text for segment in segments).strip()
     return {'text': text, 'language': info.language, 'duration': round(info.duration, 2)}
 
 
 @router.post('/api/transcribe')
-async def transcribe_audio(audio: UploadFile = File(...)) -> dict[str, Any]:
+async def transcribe_audio(audio: UploadFile = File(...), hands_free: bool = Form(False)) -> dict[str, Any]:
     if not audio.content_type or not audio.content_type.startswith('audio/'):
         raise HTTPException(status_code=415, detail='音声ファイルを送信してください。')
 
@@ -68,7 +69,7 @@ async def transcribe_audio(audio: UploadFile = File(...)) -> dict[str, Any]:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temporary_file:
             temporary_file.write(contents)
             temporary_path = Path(temporary_file.name)
-        return await run_in_threadpool(transcribe_file, temporary_path)
+        return await run_in_threadpool(transcribe_file, temporary_path, hands_free)
     except Exception as error:
         logger.exception('Local transcription failed')
         raise HTTPException(

@@ -2,25 +2,40 @@ export type SessionPhase = 'off' | 'starting' | 'standby' | 'listening' | 'proce
 
 export class UtteranceBuffer {
 	private preroll: Float32Array[] = []
+	private prerollSize = 0
 	private frames: Float32Array[] = []
 	private size = 0
 	private recording = false
 
-	reset() { this.preroll = []; this.frames = []; this.size = 0; this.recording = false }
+	reset() { this.preroll = []; this.prerollSize = 0; this.frames = []; this.size = 0; this.recording = false }
 
 	begin() {
 		if (this.recording) return
 		this.frames = this.preroll
 		this.preroll = []
-		this.size = this.frames.reduce((total, frame) => total + frame.length, 0)
+		this.size = this.prerollSize
+		this.prerollSize = 0
 		this.recording = true
 	}
 
 	push(frame: Float32Array, active: boolean) {
 		if (!active) { this.reset(); return true }
 		if (!this.recording) {
-			this.preroll.push(frame.slice())
-			if (this.preroll.length > 20) this.preroll.shift()
+			const limit = 6400
+			const retained = frame.slice(-limit)
+			this.preroll.push(retained)
+			this.prerollSize += retained.length
+			while (this.prerollSize > limit) {
+				const oldest = this.preroll[0]
+				const excess = this.prerollSize - limit
+				if (oldest.length <= excess) {
+					this.preroll.shift()
+					this.prerollSize -= oldest.length
+				} else {
+					this.preroll[0] = oldest.subarray(excess)
+					this.prerollSize -= excess
+				}
+			}
 			return true
 		}
 		if (this.size + frame.length > 16000 * 30) { this.reset(); return false }
