@@ -1,242 +1,42 @@
-# NORN コード地図
+# NORN バックエンドのコード地図
 
-_対象：Google Drive フォルダ内のバックエンド一式（Python 30ファイル、約8,300行＋テスト約4,700行）_
-_目的：新機能を足すとき・壊れたとき・AIに修正を頼むときに「どこを見ればいいか」が分かるようにする_
+## どこから読むか
 
----
+まず [main.py](./main.py) の `include_router` で担当機能を探します。会話とタスクは、HTTPの入口を `routes.py` / `task_routes.py` に分けています。ほかの機能では、各モジュールの `router` が入口です。
 
-## 1. このプログラムは何か
+| 場所 | 担当 |
+|---|---|
+| [main.py](./main.py) / [desktop_service.py](./desktop_service.py) | FastAPIの組み立て・起動と終了。Windows版は後者から起動 |
+| [core/](./core/) | [settings.py](./core/settings.py) が設定とパス、[database.py](./core/database.py) がSQLiteの接続・トランザクション・スキーマ管理 |
+| [conversation/](./conversation/) | [routes.py](./conversation/routes.py) がHTTPの入口、[chat.py](./conversation/chat.py) が会話とツール実行の進行、[history.py](./conversation/history.py) が履歴の読み出し。キャラクター設定とシステムプロンプトは [prompts.py](./conversation/prompts.py)、自動タスク判定は [automatic_tasks.py](./conversation/automatic_tasks.py)、操作結果からの返答は [action_replies.py](./conversation/action_replies.py)。LLM待ち時間は [llm_client.py](./conversation/llm_client.py)、レート制限は [llm_limits.py](./conversation/llm_limits.py) |
+| [memory/](./memory/) | [service.py](./memory/service.py) が記憶の登録・検索、[storage.py](./memory/storage.py) がMarkdownと管理情報の読み書き、[consolidation.py](./memory/consolidation.py) が会話からの日次抽出と要約への統合 |
+| [schedule/](./schedule/) | [events.py](./schedule/events.py) が予定の管理、[work_calendar.py](./schedule/work_calendar.py) が勤務時間と例外日、[reminders.py](./schedule/reminders.py) が通知と延長、[actions.py](./schedule/actions.py) が予定の一括変更と結果の検証 |
+| [planning/](./planning/) | [task_routes.py](./planning/task_routes.py) がタスクAPI、[task_models.py](./planning/task_models.py) が入出力の検証、[tasks.py](./planning/tasks.py) がタスク・依存関係・作業枠の永続化、[task_allocation.py](./planning/task_allocation.py) が空き枠と配分案の計算、[task_tools.py](./planning/task_tools.py) がLLM向けのタスク操作。[goals.py](./planning/goals.py) は目標とプロジェクト、[routines.py](./planning/routines.py) はルーティン、[routine_planning.py](./planning/routine_planning.py) は実施枠の配置 |
+| [activity/](./activity/) | [logs.py](./activity/logs.py) が実績記録、[sessions.py](./activity/sessions.py) が作業セッションと集計、[tools.py](./activity/tools.py) がLLM向けの実績操作 |
+| [integrations/](./integrations/) | [google_calendar.py](./integrations/google_calendar.py) がOAuth・双方向同期・競合解決 |
+| [voice/](./voice/) | [stt.py](./voice/stt.py) が文字起こし、[tts.py](./voice/tts.py) が合成サービスと [tts_worker.py](./voice/tts_worker.py) の子プロセス管理、[wake.py](./voice/wake.py) がウェイクワードのAPI。個人プロファイルは [personal_wake.py](./voice/personal_wake.py)、録音の検証と変換は [calibration.py](./voice/calibration.py)、モデルの配置先は [wake_model.py](./voice/wake_model.py)、遅延の記録は [metrics.py](./voice/metrics.py) |
+| [tools/](./tools/) / [tests/](./tests/) | 開発・保守用CLIとテスト。`tools/` はLLM用の機能群ではなく、人が実行するコマンド |
 
-FastAPI 製のローカル AI アシスタント「NORN」のバックエンド。
+## 主な処理の流れ
 
-- 頭脳は外部 LLM（OpenAI 互換 API、`.env` の `LLM_BASE_URL` / `LLM_MODEL` で指定。今は Gemini 前提の痕跡あり）
-- 仕事の範囲は **予定・タスク・ルーティン・記憶・目標** の管理＋音声入出力
-- データは全部 SQLite 1ファイル（`data/norn.sqlite3`）に保存
-- フロントエンドは別リポジトリ（このフォルダには無い）。`127.0.0.1` 上で動く前提
+- **会話:** `POST /api/chat` → 会話ルート → 会話サービス → 履歴と長期記憶を参照 → LLMと機能ツール → 会話をSQLiteへ保存。
+- **タスクの時間配分:** タスクAPIまたは会話のタスクツール → 空き枠・配分を計算。保存を伴う操作はタスクの永続化処理が担当。
+- **長期記憶:** バックグラウンド処理が会話から日次ノートを生成し、要点を `MEMORY.md` に統合する。通常の会話では要約を参照し、日次ノートは必要時に検索する。
+- **音声遅延:** 計測値の記録は [metrics.py](./voice/metrics.py)、記録済みCSVの集計は [analyze_voice_latency.py](./tools/analyze_voice_latency.py)。この2つは別の責務で、集計CLIはサーバーから呼ばれない。
 
-## 2. 全体像（層で見る）
+## ローカルコマンド
 
-```
-[フロントエンド（別置き）]
-        │ HTTP / WebSocket
-        ▼
-[入口]  app.py ── 各モジュールの router を束ねるだけ
-        │
-        ├─[会話の司令塔] chat.py ── LLMを呼び、ツールを回す
-        │        │ import
-        │        ▼
-        │   [ツール群] events / tasks / memory / planning / routines
-        │              routine_planning / reminders / schedule_actions
-        │              execution_tools
-        │        │ import
-        │        ▼
-        ├─[ドメイン本体] 各モジュールが「API」と「DB操作」を両方持つ
-        │
-        ├─[外部連携] google_calendar.py（同期ワーカーが常駐）
-        │
-        ├─[音声] voice.py(STT) / tts.py＋tts_worker.py(TTS) / wake.py(ウェイクワード)
-        │
-        ▼
-[基盤]  database.py（全テーブル定義＋接続） / settings.py（環境変数）
-        │
-        ▼
-   SQLite (norn.sqlite3)
+リポジトリのルートから、NORNと同じ仮想環境で実行します。
+
+```bash
+.venv/bin/python -m pytest backend/tests
+.venv/bin/python -m backend.tools.analyze_voice_latency
+.venv/bin/python -m backend.tools.setup_voice_models
+.venv/bin/python -m backend.tools.wake_calibration --self-test
+.venv/bin/python -m backend.tools.memory_eval
 ```
 
-**依存の中心は2つだけ覚えればいい：**
-
-- `database.py` … ほぼ全モジュールが import する。テーブル定義はここにしかない
-- `chat.py` … ツール群を全部 import する司令塔。逆にツール側は chat を import しない（schedule_actions などが llm を直接叩く例外あり）
-
-## 3. 起動の流れ
-
-| ファイル | 役割 |
-|---|---|
-| `desktop_service.py` | デスクトップ版の起動器。空きポートに uvicorn を立て、フロントに URL を知らせる |
-| `app.py` | FastAPI 本体。起動時に DB 初期化 → TTS サービス開始 → Google カレンダー同期ワーカー開始。`/api/status` だけ自前で持ち、残りは各 router を include |
-| `settings.py` | 環境変数の集約。全モジュールがここ経由で設定を読む。LLM接続先・DBパス・キャラ設定パス・Google認証情報など |
-
-## 4. モジュール地図
-
-### 4-1. 会話・LLM
-
-| ファイル | 行数 | 中身 |
-|---|---|---|
-| `chat.py` | 1,021 | **最重要＆最難関**。下記に内部地図あり |
-| `llm_limits.py` | 49 | LLM が 429 を返したら全体をクールダウンで止める係 |
-
-**chat.py の内部地図**（上から順に）：
-
-| 行あたり | ブロック | 役割 |
-|---|---|---|
-| 36–128 | LLM 呼び出し基盤＋記憶ポリシー文 | `post_llm_request` と、記憶に保存してよい/いけない情報の規則文 |
-| 130–470 | 自動タスク意図の抽出 | ユーザーの発言から「タスク化すべきもの」を先回りで判定し、裏で登録する仕掛け（`prepare_automatic_tasks`、`allocate_automatic_task`） |
-| 473–503 | `build_system_prompt` | キャラ設定 `characters/active.json` ＋機能規則を合成してシステムプロンプトを作る |
-| 504–564 | `generate_action_reply` | ツール実行結果をもとに返答文を作る。DBの実状態と返答が食い違ったら1回だけ作り直す |
-| 565–772 | `generate_llm_reply` | **ツール実行ループ本体**。最大8回転。重複した変更ツールの再実行ガード付き |
-| 773–918 | 記憶の自動抽出 | 会話後に未処理メッセージを拾い、LLMに記憶候補を抽出させる（`extract_due_memories`） |
-| 918–1,021 | 会話 API | `GET /api/conversations`、`POST /api/chat` など |
-
-ツール定義の出どころ（chat が束ねる9系統）：
-
-- 予定 … `events.py` の `SCHEDULE_TOOLS`
-- タスク … `tasks.py` の `TASK_TOOLS`
-- 記憶 … `memory.py` の `MEMORY_TOOLS`
-- 目標/プロジェクト … `planning.py` の `GOAL_PROJECT_TOOLS`
-- リマインド … `reminders.py` の `REMINDER_TOOLS`（実体は予定延長のみ）
-- 一括スケジュール … `schedule_actions.py` の `BATCH_TOOLS`
-- ルーティン … `routines.py` の `ROUTINE_TOOLS`
-- ルーティン計画 … `routine_planning.py` の `ROUTINE_PLAN_TOOLS`
-- 実績記録 … `execution_tools.py` の `EXECUTION_TOOLS`
-
-※発言内容が予定・タスク系と判定されたターンは、渡すツールが読み取り＋スケジュール系だけに絞られる（chat.py 605行目あたり）。
-
-### 4-2. ドメイン本体（API＋DB操作が同居）
-
-| ファイル | 行数 | 担当 |
-|---|---|---|
-| `events.py` | 488 | 予定（ローカルDB上のイベント）の CRUD とツール定義 |
-| `tasks.py` | 1,419 | **最大ファイル**。タスク、依存関係、作業枠（allocation）、空き枠計算、配置プランまで全部 |
-| `planning.py` | 587 | 目標（goals）とプロジェクト。期限が来た目標の見直しを会話に差し込む係もここ |
-| `routines.py` | 517 | ルーティンの定義と計画（plans） |
-| `routine_planning.py` | 378 | ルーティンの実施枠（occurrences）を空き時間に自動配置する計算 |
-| `schedule_actions.py` | 334 | 複数の予定変更を一括適用するバッチ処理＋**返答が実状態と一致するか検証**する係 |
-| `reminders.py` | 333 | 予定の開始/終了に合わせた通知文の生成（フロントのポーリングで取得）と、予定の延長処理 |
-| `execution.py` | 156 | 作業実績ログの API |
-| `execution_tools.py` | 242 | 「終わった/できなかった」報告を実績に結びつけるツール |
-| `work_sessions.py` | 219 | 作業セッションの開始/終了と、期間内の実績サマリー |
-| `work_calendar.py` | 166 | 勤務カレンダー（就業日・就業時間と例外日）。空き枠計算の土台 |
-| `google_calendar.py` | 644 | Google カレンダーとの双方向同期。OAuth、5分ごとの同期ワーカー、競合の記録と解決 API |
-
-### 4-3. 記憶
-
-| ファイル | 役割 |
-|---|---|
-| `memory.py` | 記憶の保存・検索・削除。検索は fastembed のローカル埋め込み＋コサイン類似度とキーワードの併用。**機微情報は保存しないフィルタ**（`SENSITIVE_MEMORY_PATTERN`）付き |
-| `memory_eval.py` | 記憶検索のしきい値を評価する単体スクリプト（API ではない） |
-
-### 4-4. 音声
-
-| ファイル | 役割 |
-|---|---|
-| `voice.py` | 音声→文字（faster-whisper）。`POST /api/transcribe` |
-| `tts.py` | 文字→音声の窓口。実体は別プロセスの `tts_worker.py`（Style-BERT-VITS2）を子プロセスとして管理 |
-| `wake.py` | ウェイクワード検出。WebSocket `/api/wake/listen` で音声フレームを受ける |
-| `personal_wake.py` | 自分の声の特徴で判定する個人ウェイク検出 |
-| `wake_calibration.py` | ウェイク判定の調整用スクリプト |
-| `voice_metrics.py` / `analyze_voice_latency.py` | 音声の遅延計測と分析 |
-| `setup_voice_models.py` | 音声モデルの初期セットアップ |
-
-### 4-5. テスト
-
-| ファイル | 役割 |
-|---|---|
-| `test_app.py` | **4,662行・175テスト**。バックエンド全体の回帰テストが1ファイルに集約 |
-| `test_voice_metrics.py` | 音声計測のテスト |
-
-## 5. 主要フロー（処理の通り道）
-
-### ① チャット1往復
-
-```
-POST /api/chat (chat.py)
-  → 履歴取得（直近20件、database.get_conversation_messages）
-  → 目標レビューの差し込み（planning、期限到来分）
-  → 自動タスク意図の抽出（LLM 1回）
-  → ツール実行ループ（最大8回、LLM＋各ツールモジュール）
-  → 返答の整合性検証（schedule_actions.verify_schedule_reply 等）
-  → 会話を DB に保存
-  → 記憶の自動抽出（extract_due_memories、LLM 1回）
-```
-
-### ② 予定を変える場合の通り道
-
-LLM → `schedule_actions.apply_schedule` → `events` / `tasks` の記録関数 → 最終競合チェック → 返答検証。**「保存した」と言う前に実状態で裏を取る**のがこのコードの流儀。
-
-### ③ 記憶が効くまで
-
-会話後の自動抽出 or LLM の `save_memory` ツール → `memory.save_memory_record`（機微フィルタ→埋め込み生成→保存）→ 次回以降、`search_memories` ツールで類似検索。
-
-### ④ Google カレンダー同期
-
-`app.py` 起動時に `sync_worker` が常駐し、5分ごとに双方向同期。ローカルとリモートが両方変わっていたら競合として記録され、`POST /api/google-calendar/conflicts/{event_id}/resolve` で解決する。
-
-### ⑤ リマインド通知
-
-サーバーから能動送信はしない。フロントが `POST /api/schedule-notices` を定期ポーリング → `reminders.claim_notices` が「いま通知すべき予定」を判定し、通知文を生成して返す。
-
-### ⑥ 音声
-
-マイク → `wake.py`（WebSocket、ウェイクワード検出）→ `voice.py`（Whisper で文字起こし）→ 通常のチャット → `tts.py` → `tts_worker.py`（音声合成）。
-
-## 6. DB テーブル地図（全22テーブル、定義は database.py）
-
-| 群 | テーブル |
-|---|---|
-| 会話 | `conversations`、`messages` |
-| 記憶 | `memories`、`memory_embeddings`、`memory_extraction_state` |
-| 予定 | `events` |
-| Google連携 | `google_calendar_sync_state`、`google_calendar_preferences`、`google_calendar_oauth_states` |
-| 目標 | `goals`、`projects` |
-| タスク | `tasks`、`task_dependencies`、`task_allocations`、`task_occurrence_links` |
-| 勤務 | `work_calendar_exceptions` |
-| ルーティン | `routines`、`routine_plans`、`routine_occurrences` |
-| 実績 | `execution_logs`、`work_sessions` |
-| 通知 | `schedule_notices` |
-
-## 7. API 早見表（全67ルート）
-
-| 群 | 代表エンドポイント | 実装 |
-|---|---|---|
-| 状態 | `GET /api/status` | app.py |
-| 会話 | `POST /api/chat`、会話・履歴の取得 | chat.py |
-| 予定 | `/api/events` CRUD | events.py |
-| タスク | `/api/tasks`、`/api/task-allocations`、空き枠・配置プラン取得 | tasks.py |
-| 目標 | `/api/goals`、`/api/projects` | planning.py |
-| ルーティン | `/api/routines`、`/api/routine-plans`、`/api/routine-occurrences` | routines.py、routine_planning.py |
-| 実績 | `/api/execution-logs`、`/api/execution-summary`、`/api/work-sessions/*` | execution.py、work_sessions.py |
-| 勤務 | `/api/work-calendar` | work_calendar.py |
-| 記憶 | `/api/memories` | memory.py |
-| 通知 | `POST /api/schedule-notices` | reminders.py |
-| Google | `/api/google-calendar/*`（状態・認可・同期・競合解決） | google_calendar.py |
-| 音声 | `/api/transcribe`、`/api/speech`、`/api/wake/*`、`/api/voice-metrics` | voice.py、tts.py、wake.py、voice_metrics.py |
-
-## 8. 「○○したい」ときはどこを見る
-
-| やりたいこと | 最初に開くファイル |
-|---|---|
-| 口調・人格を変えたい | `characters/active.json`（このフォルダ外）。無ければ chat.py の `DEFAULT_PERSONA` |
-| 機能上の規則（システムプロンプト）を変えたい | chat.py の `SYSTEM_PROMPT` と `build_system_prompt` |
-| LLM の接続先・モデルを変えたい | `.env`（`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`）、読み込みは settings.py |
-| 新しいツールを LLM に使わせたい | 定義は担当モジュールの `*_TOOLS`、実行は `execute_*_tool`、登録は chat.py 605行目の束ね |
-| 予定の仕様を変えたい | events.py（＋競合が絡むなら google_calendar.py） |
-| タスクの割り当て計算を変えたい | tasks.py の allocation 系関数、勤務条件は work_calendar.py |
-| ルーティンの自動配置を変えたい | routine_planning.py |
-| 記憶の保存ルールを変えたい | memory.py のフィルタと chat.py 冒頭の記憶ポリシー文 |
-| 通知の文面・タイミングを変えたい | reminders.py の `generate_notice_text` / `claim_notices` |
-| テーブルを足したい | database.py の初期化処理（マイグレーションの前例もここ） |
-| 音声まわりを変えたい | STT は voice.py、TTS は tts.py＋tts_worker.py、起動検出は wake.py |
-
-## 9. おすすめの読書順序
-
-1. `app.py`（82行）… 全体の入口。これで「部品の名前」が揃う
-2. `settings.py`（42行）… 何が設定で変えられるか
-3. `database.py` のテーブル定義だけ … データの形を先に掴む
-4. `chat.py` の `generate_llm_reply` と `_handle_chat` … 司令塔の動き
-5. 興味のあるドメインを1つ（例：`reminders.py` は333行で完結してて読みやすい）
-
-## 10. 既知の弱点（地図上の「未整備区間」）
-
-- LLM は単一接続先のみで、フォールバックなし。429 では全体が止まる（llm_limits.py）
-- 会話履歴は直近20件のみで、要約圧縮がない
-- トークン使用量の計測がない
-- Web検索・メール・ファイル操作のツールがない（道具は予定/タスク/記憶/ルーティンのみ）
-- 通知はフロントのポーリング依存で、アプリを閉じると届かない
-- バックアップ/書き出し/取り消しの仕組みがない
-- API に認証がない（127.0.0.1 前提）。Google のトークンは平文 JSON 保存
-- README・.env.example が無く、この地図がその代替
-
-## 11. 追補：cron（定期実行）機能の設計メモ
+## 追補：cron（定期実行）機能の設計メモ（未実装）
 
 _未実装機能の追加設計。AIに実装を頼むときは、この節ごと渡せば前提が揃うように書いてある。_
 

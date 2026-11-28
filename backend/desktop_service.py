@@ -4,6 +4,7 @@ import os
 import socket
 import sys
 import threading
+from pathlib import Path
 from urllib.parse import urlparse
 
 import uvicorn
@@ -31,7 +32,7 @@ def main():
             if self.started:
                 print('NORN_DESKTOP_READY ' + json.dumps({'api_url': address, 'pid': os.getpid()}), flush=True)
 
-    server = DesktopServer(uvicorn.Config('app:app', host='127.0.0.1', port=listener.getsockname()[1],
+    server = DesktopServer(uvicorn.Config('backend.main:app', host='127.0.0.1', port=listener.getsockname()[1],
                                           timeout_graceful_shutdown=15))
 
     def control():
@@ -48,4 +49,7 @@ def main():
 
 
 if __name__ == '__main__':
+    # Installed desktop versions invoke this file by path.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     main()

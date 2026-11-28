@@ -284,7 +284,7 @@ NORN本体と音声ワーカーは同じPython仮想環境と依存関係を使�
 
 ## 7. システム構成・モジュール設計
 
-### 7.1 初期リポジトリ構成
+### 7.1 リポジトリ構成
 
 ```text
 norn/
@@ -297,14 +297,19 @@ norn/
 │   │   └── App.tsx
 │   └── package.json
 ├── backend/                  # Python + FastAPI
-│   ├── app/
-│   │   ├── api/
-│   │   ├── core/
-│   │   ├── database/
-│   │   ├── schemas/
-│   │   └── main.py
+│   ├── main.py               # FastAPIの組み立て・起動と終了
+│   ├── desktop_service.py    # Windows版からの起動
+│   ├── core/                 # 設定、SQLiteの接続・スキーマ
+│   ├── conversation/         # 会話ルート、履歴、LLMとのやりとり
+│   ├── memory/               # 長期記憶の検索・保存・統合
+│   ├── schedule/             # 予定、勤務日、通知、一括操作
+│   ├── planning/             # タスク、時間配分、目標、ルーティン
+│   ├── activity/             # 実績ログ、作業セッション
+│   ├── integrations/         # Google Calendar連携
+│   ├── voice/                # STT、TTS、ウェイクワード、遅延計測
+│   ├── tools/                # 開発・保守用CLI
 │   ├── tests/
-│   └── requirements.txt または pyproject.toml
+│   └── requirements.txt
 ├── docs/
 │   └── spec.md
 ├── data/                     # Git管理対象外：DB等
@@ -316,20 +321,9 @@ norn/
 └── README.md
 ```
 
-機能拡張に応じて、backend配下に `llm/`、`memory/`、`tools/`、`voice/`、`integrations/` 等を追加する。最初から空のモジュールを大量に作らず、実装フェーズに合わせて追加する。
-
 ### 7.2 モジュール責務
 
-- `frontend`: 画面表示、ユーザー操作、API呼び出し
-- `backend/app/api`: HTTP APIのルーティングと入出力
-- `backend/app/core`: 会話制御、エージェントループ、計画、権限判定
-- `backend/app/database`: DB接続、初期化、永続化
-- `llm`: LLMプロバイダーとの通信（追加フェーズで導入）
-- `memory`: 記憶の保存・検索（追加フェーズで導入）
-- `tools`: AIが呼び出せる限定された操作（追加フェーズで導入）
-- `voice`: STT/TTSと音声デバイス管理（追加フェーズで導入）
-- `integrations`: 外部サービス連携（追加フェーズで導入）
-- `tests`: 単体・統合テスト
+バックエンドは機能ごとのパッケージにまとめる。会話・タスクのように複数の責務を持つ機能は、HTTPの入口、処理、永続化・計算・LLMツール定義を名前で区別する。共通基盤は各機能に依存しない。`backend/tools` は人が実行するCLIであり、LLMが呼び出すツールとは区別する。ファイルごとの役割は[コード地図](../backend/NORN_CODE_MAP.md)を参照。
 
 ### 7.3 基本処理フロー
 

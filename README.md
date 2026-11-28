@@ -97,6 +97,15 @@ bash start.sh
 
 会話は再起動後も一つのスレッドで続きます。以前の複数の会話も削除せず日時順に表示し、古い履歴は「過去の会話を読み込む」から確認できます。LLMには統合履歴の直近20件と長期記憶の要約を渡します。
 
+## バックエンドの開発
+
+ファイルごとの役割と処理の流れは[バックエンドのコード地図](backend/NORN_CODE_MAP.md)を参照してください。テストと音声遅延の分析は、リポジトリのルートから実行します。
+
+```bash
+.venv/bin/python -m pytest backend/tests
+.venv/bin/python -m backend.tools.analyze_voice_latency
+```
+
 ## 長期記憶
 
 長期記憶の要約は `data/memory/MEMORY.md`、会話から抽出した日々の要点は `data/memory/YYYY-MM-DD.md` に保存されます。通常の会話では要約だけを読み、日次ノートは検索や整理の際に参照します。ファイルは手動で確認・編集できます。
