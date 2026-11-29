@@ -12,6 +12,7 @@ import {
   Clock3,
   Mic,
   MicOff,
+  Menu,
   Plus,
   Pencil,
   Send,
@@ -21,6 +22,7 @@ import {
   Trash2,
   Play,
   Square,
+  X,
 } from 'lucide-react'
 import GoalsView from './GoalsView'
 import ActualsView from './ActualsView'
@@ -164,6 +166,10 @@ export default function NornApp() {
     () => new URLSearchParams(window.location.search).get('googleCalendar') === 'connected',
   )
   const [view, setView] = useState<AppView>('chat')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null)
+  const navigationRef = useRef<HTMLElement | null>(null)
+  const sidebarRef = useRef<HTMLElement | null>(null)
   const [calendarMode, setCalendarMode] = useState<CalendarMode>('week')
   const [selectedDate, setSelectedDate] = useState(() => localDateKey(new Date()))
   const [events, setEvents] = useState<EventItem[]>([])
@@ -192,6 +198,48 @@ export default function NornApp() {
   const startHandsFreeOnLoad = useEffectEvent(() => {
     if (handsFree.phase === 'off') void handsFree.enable()
   })
+
+  function closeMenu() {
+    setMenuOpen(false)
+    menuButtonRef.current?.focus()
+  }
+
+  function selectView(nextView: AppView) {
+    setView(nextView)
+    if (menuOpen) closeMenu()
+  }
+
+  useEffect(() => {
+    if (!menuOpen) return
+    navigationRef.current?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus()
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        closeMenu()
+      } else if (event.key === 'Tab') {
+        const buttons = Array.from(sidebarRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+          .filter((button) => button.getClientRects().length > 0)
+        const first = buttons[0]
+        const last = buttons[buttons.length - 1]
+        if (first && last && (!sidebarRef.current?.contains(document.activeElement)
+          || (event.shiftKey && document.activeElement === first)
+          || (!event.shiftKey && document.activeElement === last))) {
+          event.preventDefault()
+          const target = event.shiftKey ? last : first
+          target.focus()
+        }
+      }
+    }
+    const desktop = window.matchMedia('(min-width: 761px)')
+    const handleResize = () => {
+      if (desktop.matches) setMenuOpen(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    desktop.addEventListener('change', handleResize)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      desktop.removeEventListener('change', handleResize)
+    }
+  }, [menuOpen])
 
   const receiveNotices = useEffectEvent((result: { conversation_id: string | null; messages: Message[] }, requestedId: string | null) => {
     if (!result.messages.length || !result.conversation_id) return
@@ -694,14 +742,21 @@ export default function NornApp() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      {menuOpen && <button className="sidebar-backdrop" type="button" aria-label="メニューを閉じる" onClick={closeMenu} />}
+      <aside ref={sidebarRef} id="main-navigation" className={`sidebar${menuOpen ? ' is-open' : ''}`}>
         <div className="brand-lockup">
           <div className="brand-mark" aria-hidden="true"><AudioLines size={22} /></div>
           <div><div className="brand-name">NORN</div><div className="brand-subtitle">PERSONAL SYSTEM</div></div>
+          <button className="sidebar-close" type="button" aria-label="メニューを閉じる" onClick={closeMenu}><X size={20} /></button>
         </div>
-        <button className="open-conversation" type="button" onClick={() => setView('chat')}>
-          <AudioLines size={17} /><span>会話を開く</span>
-        </button>
+        <nav ref={navigationRef} className="main-view-switch" aria-label="表示切替">
+          <button className={view === 'chat' ? 'is-active' : ''} aria-current={view === 'chat' ? 'page' : undefined} type="button" onClick={() => selectView('chat')}><AudioLines size={16} />会話</button>
+          <button className={view === 'feed' ? 'is-active' : ''} aria-current={view === 'feed' ? 'page' : undefined} type="button" onClick={() => selectView('feed')}><Sparkles size={16} />フィード</button>
+          <button className={view === 'schedule' ? 'is-active' : ''} aria-current={view === 'schedule' ? 'page' : undefined} type="button" onClick={() => selectView('schedule')}><CalendarDays size={16} />予定</button>
+          <button className={view === 'tasks' ? 'is-active' : ''} aria-current={view === 'tasks' ? 'page' : undefined} type="button" onClick={() => selectView('tasks')}><ClipboardList size={16} />タスク</button>
+          <button className={view === 'actuals' ? 'is-active' : ''} aria-current={view === 'actuals' ? 'page' : undefined} type="button" onClick={() => selectView('actuals')}><ClipboardCheck size={16} />実績</button>
+          <button className={view === 'goals' ? 'is-active' : ''} aria-current={view === 'goals' ? 'page' : undefined} type="button" onClick={() => selectView('goals')}><Target size={16} />目標</button>
+        </nav>
         <div className="sidebar-bottom">
           <div className="local-status">
             <span className="status-indicator" />
@@ -719,16 +774,11 @@ export default function NornApp() {
 
       <main className="main-panel">
         <header className="topbar">
-          <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'actuals' ? '実績' : view === 'feed' ? 'フィード' : '目標'}</h1></div>
+          <div className="topbar-heading">
+            <button ref={menuButtonRef} className="icon-button sidebar-menu-button" type="button" aria-label="メニューを開く" aria-controls="main-navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Menu size={20} /></button>
+            <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'actuals' ? '実績' : view === 'feed' ? 'フィード' : '目標'}</h1></div>
+          </div>
           <div className="topbar-actions">
-            <nav className="main-view-switch" aria-label="表示切替">
-              <button className={view === 'chat' ? 'is-active' : ''} type="button" onClick={() => setView('chat')}><AudioLines size={15} />会話</button>
-              <button className={view === 'feed' ? 'is-active' : ''} type="button" onClick={() => setView('feed')}><Sparkles size={15} />フィード</button>
-              <button className={view === 'schedule' ? 'is-active' : ''} type="button" onClick={() => setView('schedule')}><CalendarDays size={15} />予定</button>
-              <button className={view === 'tasks' ? 'is-active' : ''} type="button" onClick={() => setView('tasks')}><ClipboardList size={15} />タスク</button>
-              <button className={view === 'actuals' ? 'is-active' : ''} type="button" onClick={() => setView('actuals')}><ClipboardCheck size={15} />実績</button>
-              <button className={view === 'goals' ? 'is-active' : ''} type="button" onClick={() => setView('goals')}><Target size={15} />目標</button>
-            </nav>
             <div className="topbar-state"><span className={`llm-dot ${status?.llm.configured ? 'is-ready' : ''}`} />
               <span>{status?.llm.configured ? 'AI接続済み' : 'AI未設定'}</span>
             </div>
