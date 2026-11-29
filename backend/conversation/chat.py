@@ -34,6 +34,7 @@ from backend.planning.goals import (
 )
 from backend.planning.task_tools import TASK_TOOLS as ALL_TASK_TOOLS, execute_task_tool
 from backend.schedule.google_events import SCHEDULE_TOOLS, execute_schedule_tool
+from backend.schedule.topic_feed import TOPIC_TOOLS, execute_topic_tool
 from backend.schedule.reminders import (
     REMINDER_TOOLS,
     execute_reminder_tool,
@@ -150,7 +151,7 @@ async def generate_llm_reply(
 
     for _ in range(8):
         check_llm_available()
-        available_tools = [*SCHEDULE_TOOLS, *TASK_TOOLS, *MEMORY_TOOLS, *GOAL_PROJECT_TOOLS, *REMINDER_TOOLS, SEARCH_TOOL]
+        available_tools = [*SCHEDULE_TOOLS, *TASK_TOOLS, *MEMORY_TOOLS, *GOAL_PROJECT_TOOLS, *REMINDER_TOOLS, *TOPIC_TOOLS, SEARCH_TOOL]
         available_names = {tool['function']['name'] for tool in available_tools}
         payload = {
             'model': settings.LLM_MODEL,
@@ -229,6 +230,7 @@ async def generate_llm_reply(
                     'save_memory', 'update_memory', 'forget_memory',
                     'create_goal', 'update_goal', 'delete_goal',
                     'create_project', 'update_project', 'delete_project',
+                    'create_topic_job', 'delete_topic_job', 'set_topic_interest',
                 }
                 if name not in available_names:
                     result = {'ok': False, 'error': '利用できないツールです。'}
@@ -259,6 +261,8 @@ async def generate_llm_reply(
                         result = await asyncio.to_thread(execute_goal_project_tool, name, arguments)
                     elif name == 'extend_schedule':
                         result = await asyncio.to_thread(execute_reminder_tool, arguments)
+                    elif name in {tool['function']['name'] for tool in TOPIC_TOOLS}:
+                        result = await asyncio.to_thread(execute_topic_tool, name, arguments)
                     elif name in task_tools:
                         result = execute_task_tool(name, arguments)
                     else:

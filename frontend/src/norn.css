@@ -92,6 +92,17 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid #668953; outli
 .topbar-state { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 10px; }
 .llm-dot.is-ready { background: #54825a; }
 .conversation-stage { display: flex; flex: 1; flex-direction: column; width: min(100%, 960px); min-height: 320px; margin: 0 auto; padding: 28px clamp(20px, 4vw, 50px) 20px; }
+.topic-schedules { margin: 18px 0; color: #5e6b5d; font-size: 12px; }
+.topic-schedules summary { color: var(--moss); cursor: pointer; font-weight: 700; }
+.topic-schedules > p { margin: 10px 0; }
+.topic-interest-list { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.topic-interest-list label { display: inline-flex; align-items: center; gap: 4px; }
+.topic-job { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.topic-job p { margin: 4px 0 0; color: #a05242; }
+.topic-form { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.topic-form label { display: inline-flex; align-items: center; gap: 4px; }
+.topic-form input, .topic-form select { color: var(--ink); }
+.topic-form fieldset { display: flex; flex-wrap: wrap; gap: 6px; border: 1px solid var(--line); }
 .welcome-state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; min-height: 410px; padding: 14px 0 30px; text-align: center; animation: enter 500ms ease both; }
 .welcome-orbit { position: relative; display: grid; place-items: center; width: 126px; height: 126px; margin-bottom: 26px; }
 .orbit-ring { position: absolute; inset: 5px; border: 1px solid rgba(47, 86, 66, .2); border-radius: 50%; }

@@ -1566,6 +1566,76 @@ def test_task_rejects_invalid_estimate_and_unknown_status(monkeypatch, tmp_path)
     assert invalid_status.status_code == 422
 
 
+def test_chat_registers_public_topic(monkeypatch, tmp_path):
+    tool_response = {'choices': [{'message': {'role': 'assistant', 'content': None, 'tool_calls': [{
+        'id': 'topic-interest', 'type': 'function', 'function': {
+            'name': 'set_topic_interest',
+            'arguments': json.dumps({'topic': 'ボカコレ', 'enabled': True}, ensure_ascii=False),
+        },
+    }]}}]}
+    responses = iter([tool_response, {'choices': [{'message': {'role': 'assistant', 'content': 'トピックを登録しました。'}}]}])
+    payloads = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            payloads.append(json)
+            return SimpleNamespace(is_error=False, json=lambda: next(responses))
+
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'topic-interest-chat.sqlite3')
+    monkeypatch.setattr(settings_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/chat', json={'content': 'ボカコレを話題に登録して'})
+        interests = client.get('/api/topic-interests').json()
+    assert response.status_code == 200
+    assert next(item for item in interests if item['topic'] == 'ボカコレ')['enabled']
+    assert 'set_topic_interest' in {tool['function']['name'] for tool in payloads[0]['tools']}
+
+
+def test_chat_registers_weekly_topic_job(monkeypatch, tmp_path):
+    tool_response = {'choices': [{'message': {'role': 'assistant', 'content': None, 'tool_calls': [{
+        'id': 'topic-job', 'type': 'function', 'function': {
+            'name': 'create_topic_job',
+            'arguments': json.dumps({'time': '08:30', 'weekdays': [0, 2]}),
+        },
+    }]}}]}
+    responses = iter([tool_response, {'choices': [{'message': {'role': 'assistant', 'content': '話題紹介を登録しました。'}}]}])
+    payloads = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            payloads.append(json)
+            return SimpleNamespace(is_error=False, json=lambda: next(responses))
+
+    monkeypatch.setattr(database_module, 'DB_PATH', tmp_path / 'topic-chat.sqlite3')
+    monkeypatch.setattr(settings_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    with TestClient(norn_app.app) as client:
+        response = client.post('/api/chat', json={'content': '月曜と水曜の8時半に話題を紹介して'})
+        jobs = client.get('/api/topic-jobs').json()
+    assert response.status_code == 200
+    assert any(job['time'] == '08:30' and job['weekdays'] == [0, 2] for job in jobs)
+    assert 'create_topic_job' in {tool['function']['name'] for tool in payloads[0]['tools']}
+
+
 def test_chat_executes_gemini_task_tool_without_approval(monkeypatch, tmp_path):
     tool_response = {
         'choices': [{
@@ -2167,6 +2237,8 @@ def test_daily_note_consolidation_updates_existing_memory(monkeypatch, tmp_path)
     calls = []
 
     async def memory_request(prompt, data):
+        if prompt == consolidation.TOPIC_BACKFILL_PROMPT:
+            return {'public_topics': []}
         calls.append(data)
         assert prompt == consolidation.MEMORY_CONSOLIDATION_PROMPT
         return {'operations': [{
@@ -2200,6 +2272,8 @@ def test_daily_note_consolidation_only_processes_new_or_edited_records(monkeypat
     calls = []
 
     async def memory_request(prompt, data):
+        if prompt == consolidation.TOPIC_BACKFILL_PROMPT:
+            return {'public_topics': []}
         assert prompt == consolidation.MEMORY_CONSOLIDATION_PROMPT
         calls.append(data)
         return {'operations': []}

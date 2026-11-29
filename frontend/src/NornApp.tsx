@@ -25,6 +25,7 @@ import {
 import GoalsView from './GoalsView'
 import ActualsView from './ActualsView'
 import TasksView from './TasksView'
+import TopicFeedView from './TopicFeedView'
 import useSpeech from './useSpeech'
 import useHandsFree, { type VoiceReplyTiming } from './useHandsFree'
 import WakeCalibrationDialog from './WakeCalibrationDialog'
@@ -37,7 +38,7 @@ type ApiStatus = {
   llm: { configured: boolean; model: string }
 }
 type VoiceState = 'idle' | 'recording' | 'transcribing'
-type AppView = 'chat' | 'schedule' | 'tasks' | 'actuals' | 'goals'
+type AppView = 'chat' | 'schedule' | 'tasks' | 'actuals' | 'goals' | 'feed'
 type CalendarMode = 'day' | 'week'
 type EventItem = {
   id: string
@@ -718,10 +719,11 @@ export default function NornApp() {
 
       <main className="main-panel">
         <header className="topbar">
-          <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'actuals' ? '実績' : '目標'}</h1></div>
+          <div><div className="eyebrow">NORN / PERSONAL SYSTEM</div><h1>{view === 'chat' ? '会話' : view === 'schedule' ? '予定' : view === 'tasks' ? 'タスク' : view === 'actuals' ? '実績' : view === 'feed' ? 'フィード' : '目標'}</h1></div>
           <div className="topbar-actions">
             <nav className="main-view-switch" aria-label="表示切替">
               <button className={view === 'chat' ? 'is-active' : ''} type="button" onClick={() => setView('chat')}><AudioLines size={15} />会話</button>
+              <button className={view === 'feed' ? 'is-active' : ''} type="button" onClick={() => setView('feed')}><Sparkles size={15} />フィード</button>
               <button className={view === 'schedule' ? 'is-active' : ''} type="button" onClick={() => setView('schedule')}><CalendarDays size={15} />予定</button>
               <button className={view === 'tasks' ? 'is-active' : ''} type="button" onClick={() => setView('tasks')}><ClipboardList size={15} />タスク</button>
               <button className={view === 'actuals' ? 'is-active' : ''} type="button" onClick={() => setView('actuals')}><ClipboardCheck size={15} />実績</button>
@@ -843,7 +845,7 @@ export default function NornApp() {
             })}
           </div>
           {events.length === 0 && !eventError && <div className="calendar-empty-note"><CalendarDays size={18} /><span>この期間に予定はありません</span></div>}
-        </section> : view === 'tasks' ? <TasksView /> : view === 'actuals' ? <ActualsView /> : (
+        </section> : view === 'feed' ? <TopicFeedView /> : view === 'tasks' ? <TasksView /> : view === 'actuals' ? <ActualsView /> : (
           <GoalsView onPlanProject={planProjectTasks} />
         )}
 
