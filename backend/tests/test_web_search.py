@@ -61,6 +61,91 @@ def test_search_reports_usage_service_failure(monkeypatch):
     assert '失敗' in result['error']
 
 
+@pytest.mark.parametrize('limited_endpoint', ['/usage', '/search'])
+def test_search_retries_rate_limit_after_rechecking_usage(monkeypatch, limited_endpoint):
+    requests = []
+    waits = []
+    original_client = httpx.AsyncClient
+
+    def handle(request):
+        requests.append(request.url.path)
+        if request.url.path == limited_endpoint and requests.count(limited_endpoint) == 1:
+            return httpx.Response(429, headers={'Retry-After': '60'})
+        if request.url.path == '/usage':
+            return httpx.Response(200, json={'account': {
+                'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 3, 'paygo_limit': 0,
+            }})
+        return httpx.Response(200, json={'results': [
+            {'title': '結果', 'url': 'https://example.com/article', 'content': '本文'},
+        ]})
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(settings, 'TAVILY_API_KEY', 'test-key')
+    monkeypatch.setattr(web_search.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(web_search.httpx, 'AsyncClient', lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    result = asyncio.run(web_search.search_web({'query': '天気'}))
+    assert result['ok']
+    assert waits == [60]
+    assert requests == (['/usage', '/usage', '/search'] if limited_endpoint == '/usage'
+                        else ['/usage', '/search', '/usage', '/search'])
+
+
+@pytest.mark.parametrize('retry_after', [None, '61', 'invalid', '60'])
+def test_search_reports_rate_limit_without_unbounded_retry(monkeypatch, retry_after):
+    requests = []
+    waits = []
+    original_client = httpx.AsyncClient
+
+    def handle(request):
+        requests.append(request.url.path)
+        return httpx.Response(429, headers={'Retry-After': retry_after} if retry_after is not None else {})
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(settings, 'TAVILY_API_KEY', 'test-key')
+    monkeypatch.setattr(web_search.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(web_search.httpx, 'AsyncClient', lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    result = asyncio.run(web_search.search_web({'query': '天気'}))
+    assert not result['ok']
+    assert '制限' in result['error']
+    assert requests == (['/usage', '/usage'] if retry_after == '60' else ['/usage'])
+    assert waits == ([60] if retry_after == '60' else [])
+
+
+def test_search_rechecks_free_quota_after_rate_limited_search(monkeypatch):
+    requests = []
+    original_client = httpx.AsyncClient
+
+    def handle(request):
+        requests.append(request.url.path)
+        if request.url.path == '/search':
+            return httpx.Response(429, headers={'Retry-After': '0'})
+        used = 3 if requests.count('/usage') == 1 else 1000
+        return httpx.Response(200, json={'account': {
+            'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': used, 'paygo_limit': 0,
+        }})
+
+    async def sleep(seconds):
+        assert seconds == 0
+
+    monkeypatch.setattr(settings, 'TAVILY_API_KEY', 'test-key')
+    monkeypatch.setattr(web_search.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(web_search.httpx, 'AsyncClient', lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    result = asyncio.run(web_search.search_web({'query': '天気'}))
+    assert not result['ok']
+    assert '無料枠' in result['error']
+    assert requests == ['/usage', '/search', '/usage']
+
+
 @pytest.mark.parametrize(('account', 'reason'), [
     ({'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 3, 'paygo_limit': 'unknown'}, '従量課金上限が0以外または不正'),
     ({'current_plan': 'Researcher', 'plan_limit': 1000, 'plan_usage': 3, 'paygo_limit': 10}, '従量課金上限が0以外または不正'),
