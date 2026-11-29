@@ -28,6 +28,7 @@ import TasksView from './TasksView'
 import useSpeech from './useSpeech'
 import useHandsFree, { type VoiceReplyTiming } from './useHandsFree'
 import WakeCalibrationDialog from './WakeCalibrationDialog'
+import { splitSearchSources } from './searchSources'
 
 type Message = { id?: number; role: 'user' | 'assistant'; content: string; created_at?: string }
 type MessagePage = { messages: Message[]; next_before: number | null }
@@ -400,8 +401,8 @@ export default function NornApp() {
         assistant_message: Message
       }
       setMessages((current) => [...current, result.user_message, result.assistant_message])
-      void speech.speak(result.assistant_message.content)
-      return result.assistant_message.content
+      void speech.speak(splitSearchSources(result.assistant_message.content).text)
+      return splitSearchSources(result.assistant_message.content).text
     } finally {
       setIsSending(false)
     }
@@ -511,7 +512,7 @@ export default function NornApp() {
       setMessages((current) => [...current, result.user_message, result.assistant_message])
       setDraft('')
       setCalendarRefresh((current) => current + 1)
-      const playback = speech.speak(result.assistant_message.content)
+      const playback = speech.speak(splitSearchSources(result.assistant_message.content).text)
       return {
         chatMs: performance.now() - chatStartedAt,
         serverMs: result.timings_ms.server_ms,
@@ -771,15 +772,24 @@ export default function NornApp() {
               {nextBefore !== null && <button className="older-messages" type="button" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>
                 {loadingOlder ? '読み込み中…' : '過去の会話を読み込む'}
               </button>}
-              {messages.map((message, index) => (
+              {messages.map((message, index) => {
+                const { text, sources } = message.role === 'assistant'
+                  ? splitSearchSources(message.content)
+                  : { text: message.content, sources: [] }
+                return (
                 <article className={`message-row ${message.role}`} key={message.id ?? `${message.created_at ?? 'message'}-${index}`}>
                   <div className="message-avatar" aria-hidden="true">{message.role === 'assistant' ? <AudioLines size={16} /> : 'YOU'}</div>
                   <div className="message-body">
                     <div className="message-label">{message.role === 'assistant' ? 'NORN' : 'あなた'}{message.created_at && <time>{formatDate(message.created_at)}</time>}</div>
-                    <p>{message.content}</p>
+                    <p>{text}</p>
+                    {sources.length > 0 && <div className="search-sources">
+                      <span>参考リンク</span>
+                      {sources.map((source) => <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer">{source.title || source.url}</a>)}
+                    </div>}
                   </div>
                 </article>
-              ))}
+                )
+              })}
               {isSending && <div className="thinking-state"><span className="thinking-pulse" />NORNが考えています</div>}
               <div ref={messagesEndRef} />
             </div>

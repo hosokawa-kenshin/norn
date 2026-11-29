@@ -551,6 +551,94 @@ def test_current_character_takes_priority_without_dropping_history(monkeypatch):
     assert '現在のキャラクター設定と異なる場合は、現在の設定を優先' in messages[0]['content']
 
 
+@pytest.mark.parametrize('successful', [True, False])
+def test_chat_uses_search_results_and_reports_failures(monkeypatch, successful):
+    payloads = []
+    search_calls = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            payloads.append(json)
+            if len(payloads) == 1:
+                message = {'content': None, 'tool_calls': [{
+                    'id': 'search', 'type': 'function',
+                    'function': {'name': 'search_web', 'arguments': '{"query":"最新情報"}'},
+                }]}
+            else:
+                message = {'content': '確認しました。'}
+            return SimpleNamespace(is_error=False, status_code=200, json=lambda: {'choices': [{'message': message}]})
+
+    async def fake_search(arguments):
+        search_calls.append(arguments)
+        if successful:
+            return {'ok': True, 'results': [{'title': '参考', 'url': 'https://example.com', 'content': '情報'}]}
+        return {'ok': False, 'error': '無料枠に達しました。'}
+
+    monkeypatch.setattr(settings_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    monkeypatch.setattr(chat_module, 'search_web', fake_search)
+    monkeypatch.setattr(chat_module, 'reminder_context', lambda _: '')
+    result = asyncio.run(chat_module.generate_llm_reply([{'role': 'user', 'content': '最新情報を教えて'}]))
+    assert search_calls == [{'query': '最新情報'}]
+    assert any(tool['function']['name'] == 'search_web' for tool in payloads[0]['tools'])
+    if successful:
+        assert '[NORN_SEARCH_SOURCES]' in result
+        assert 'https://example.com' in result
+    else:
+        assert '無料枠に達しました' in result
+        assert '確認しました。' not in result
+        assert '[NORN_SEARCH_SOURCES]' not in result
+
+
+def test_chat_limits_searches_per_turn(monkeypatch):
+    searches = []
+    requests = 0
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                message = {'content': None, 'tool_calls': [{
+                    'id': str(index), 'type': 'function',
+                    'function': {'name': 'search_web', 'arguments': '{"query":"最新情報"}'},
+                } for index in range(3)]}
+            else:
+                message = {'content': '確認しました。'}
+            return SimpleNamespace(is_error=False, status_code=200, json=lambda: {'choices': [{'message': message}]})
+
+    async def fake_search(arguments):
+        searches.append(arguments)
+        return {'ok': True, 'results': [{'title': '参考', 'url': 'https://example.com', 'content': '情報'}]}
+
+    monkeypatch.setattr(settings_module, 'LLM_MODEL', 'test-model')
+    monkeypatch.setattr(chat_module.httpx, 'AsyncClient', FakeAsyncClient)
+    monkeypatch.setattr(chat_module, 'search_web', fake_search)
+    monkeypatch.setattr(chat_module, 'reminder_context', lambda _: '')
+    result = asyncio.run(chat_module.generate_llm_reply([{'role': 'user', 'content': '最新情報を教えて'}]))
+    assert len(searches) == 2
+    assert '検索できる回数の上限' in result
+    assert result.count('https://example.com') == 1
+
+
 def test_notice_generation_uses_character_speech_style(monkeypatch, mock_notice_generation):
     payloads = []
     settings_module.CHARACTER_PATH.write_text(

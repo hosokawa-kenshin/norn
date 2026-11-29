@@ -30,6 +30,7 @@ STT_COMPUTE_TYPE = os.getenv('STT_COMPUTE_TYPE', 'int8')
 LLM_BASE_URL = os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
 LLM_API_KEY = os.getenv('LLM_API_KEY', '')
 LLM_MODEL = os.getenv('LLM_MODEL', '')
+TAVILY_API_KEY = os.getenv('TAVILY_API_KEY', '')
 MAX_AUDIO_BYTES = int(os.getenv('MAX_AUDIO_MB', '20')) * 1024 * 1024
 MAX_MESSAGE_LENGTH = 4000
 PLANNING_DAY_START = os.getenv('NORN_PLANNING_DAY_START', '09:00')
