@@ -3,8 +3,6 @@ import { CircleAlert, ClipboardCheck, Play, Square } from 'lucide-react'
 
 type ExecutionStatus = 'completed' | 'partial' | 'skipped' | 'cancelled'
 type TaskOption = { id: string; title: string; status: string }
-type OccurrenceOption = { id: string; routine_id: string; scheduled_start: string; status: string }
-type RoutineOption = { id: string; title: string }
 type ActiveSession = {
   id: string
   title: string | null
@@ -57,15 +55,9 @@ function elapsedMinutes(startedAt: string, now: number) {
   return Math.max(0, Math.floor((now - new Date(startedAt).getTime()) / 60000))
 }
 
-function slotLabel(start: string) {
-  return new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(start))
-}
-
 export default function ActualsView() {
   const [active, setActive] = useState<ActiveSession | null>(null)
   const [tasks, setTasks] = useState<TaskOption[]>([])
-  const [occurrences, setOccurrences] = useState<OccurrenceOption[]>([])
-  const [routines, setRoutines] = useState<RoutineOption[]>([])
   const [summary, setSummary] = useState<Summary | null>(null)
   const [target, setTarget] = useState('')
   const [status, setStatus] = useState<ExecutionStatus>('completed')
@@ -80,17 +72,13 @@ export default function ActualsView() {
   const [now, setNow] = useState(() => Date.now())
 
   async function load() {
-    const [session, taskItems, occurrenceItems, routineItems, summaryItem] = await Promise.all([
+    const [session, taskItems, summaryItem] = await Promise.all([
       fetchJson<ActiveSession | null>('/api/work-sessions/active'),
       fetchJson<TaskOption[]>('/api/tasks'),
-      fetchJson<OccurrenceOption[]>('/api/routine-occurrences'),
-      fetchJson<RoutineOption[]>('/api/routines?active=true'),
       fetchJson<Summary>('/api/execution-summary'),
     ])
     setActive(session)
-    setTasks(taskItems.filter((task) => task.status === 'open'))
-    setOccurrences(occurrenceItems.filter((item) => item.status === 'scheduled'))
-    setRoutines(routineItems)
+    setTasks(taskItems.filter((task) => task.status === 'open' || task.status === 'in_progress'))
     setSummary(summaryItem)
   }
 
@@ -99,16 +87,12 @@ export default function ActualsView() {
     Promise.all([
       fetchJson<ActiveSession | null>('/api/work-sessions/active'),
       fetchJson<TaskOption[]>('/api/tasks'),
-      fetchJson<OccurrenceOption[]>('/api/routine-occurrences'),
-      fetchJson<RoutineOption[]>('/api/routines?active=true'),
       fetchJson<Summary>('/api/execution-summary'),
     ])
-      .then(([session, taskItems, occurrenceItems, routineItems, summaryItem]) => {
+      .then(([session, taskItems, summaryItem]) => {
         if (!alive) return
         setActive(session)
-        setTasks(taskItems.filter((task) => task.status === 'open'))
-        setOccurrences(occurrenceItems.filter((item) => item.status === 'scheduled'))
-        setRoutines(routineItems)
+        setTasks(taskItems.filter((task) => task.status === 'open' || task.status === 'in_progress'))
         setSummary(summaryItem)
       })
       .catch((reason) => { if (alive) setError(reason instanceof Error ? reason.message : '実績を取得できませんでした。') })
@@ -170,7 +154,6 @@ export default function ActualsView() {
     })
   }
 
-  const routineTitle = (id: string) => routines.find((routine) => routine.id === id)?.title ?? 'ルーティン'
   const rows = summary ? [...summary.tasks, ...summary.routines] : []
 
   return (
@@ -207,7 +190,6 @@ export default function ActualsView() {
           <label className="task-field">開始する作業<select value={target} onChange={(event) => setTarget(event.target.value)}>
             <option value="">選択してください</option>
             {tasks.length > 0 && <optgroup label="タスク">{tasks.map((task) => <option key={task.id} value={`task_id:${task.id}`}>{task.title}</option>)}</optgroup>}
-            {occurrences.length > 0 && <optgroup label="ルーティンの予定">{occurrences.map((item) => <option key={item.id} value={`occurrence_id:${item.id}`}>{routineTitle(item.routine_id)}（{slotLabel(item.scheduled_start)}）</option>)}</optgroup>}
           </select></label>
           <div className="goal-toolbar-actions">
             <button className="add-event-button" type="submit" disabled={isBusy || !target}><Play size={15} />作業を開始</button>

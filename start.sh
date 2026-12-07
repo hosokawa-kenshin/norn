@@ -78,7 +78,7 @@ export PATH="$(dirname -- "$NODE_EXECUTABLE"):$PATH"
 
 NORN_API_URL="$API_URL" NORN_FRONTEND_URL="http://127.0.0.1:$FRONTEND_PORT" \
   NORN_GOOGLE_REDIRECT_URI="$API_URL/" \
-  "$UVICORN" app:app --app-dir "$ROOT_DIR/backend" --host 127.0.0.1 --port "$API_PORT" &
+  "$UVICORN" backend.main:app --app-dir "$ROOT_DIR" --host 127.0.0.1 --port "$API_PORT" &
 BACKEND_PID=$!
 (
   cd "$ROOT_DIR/frontend"

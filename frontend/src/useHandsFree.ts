@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { UtteranceBuffer, VoiceSession, isConversationEnd, stripWakePhrase, type SessionPhase } from './voiceSession'
+import { StreamingTranscription, UtteranceBuffer, VoiceSession, isConversationEnd, stripWakePhrase, type SessionPhase } from './voiceSession'
 import type { MicVAD } from '@ricky0123/vad-web'
 
 export type VoiceReplyTiming = {
@@ -22,6 +22,8 @@ export default function useHandsFree(options: Options) {
 	useEffect(() => { latest.current = options }, [options])
 	const session = useRef(new VoiceSession())
 	const utterance = useRef(new UtteranceBuffer())
+	const transcription = useRef<StreamingTranscription | null>(null)
+	const streamingEnabled = useRef(false)
 	const [phase, setPhase] = useState<SessionPhase>('off')
 	const [error, setError] = useState('')
 	const [phrase, setPhrase] = useState('ねぇノルン')
@@ -41,6 +43,20 @@ export default function useHandsFree(options: Options) {
 
 	function publish() { setPhase(session.current.phase) }
 
+	function startTranscription() {
+		if (!streamingEnabled.current || transcription.current) return
+		transcription.current = new StreamingTranscription(async (audio, start, end, signal) => {
+			const form = new FormData()
+			form.append('audio', new Blob([new Float32Array(audio).buffer], { type: 'application/octet-stream' }), 'chunk.pcm')
+			form.append('start', String(start))
+			form.append('end', String(end))
+			const response = await fetch('/api/transcribe/chunk', { method: 'POST', body: form, signal })
+			if (!response.ok) throw new Error('発話中の音声認識に失敗しました。')
+			const result = await response.json() as { text: string }
+			return result.text
+		})
+	}
+
 	function beginReply() {
 		if (session.current.phase !== 'standby') return
 		if (!session.current.wake(Date.now())) return
@@ -54,6 +70,8 @@ export default function useHandsFree(options: Options) {
 
 	function endSession() {
 		request.current?.abort()
+		transcription.current?.cancel()
+		transcription.current = null
 		capture.current = false
 		utterance.current.reset()
 		firstUtterance.current = false
@@ -67,6 +85,9 @@ export default function useHandsFree(options: Options) {
 	async function disable() {
 		epoch.current += 1
 		request.current?.abort()
+		transcription.current?.cancel()
+		transcription.current = null
+		streamingEnabled.current = false
 		latest.current.onInterrupt()
 		const previous = vad.current
 		vad.current = null
@@ -109,8 +130,19 @@ export default function useHandsFree(options: Options) {
 			const status = await response.json() as { available: boolean; phrase: string }
 			if (!status.available) throw new Error('日本語ウェイクワードモデルを配置してください。')
 			setPhrase(status.phrase)
+			const streamingStatus = await fetch('/api/transcribe/streaming-status', { signal: startup.signal })
+			if (!streamingStatus.ok) throw new Error('音声認識の状態を取得できません。')
+			const streaming = await streamingStatus.json() as { enabled: boolean }
+			streamingEnabled.current = streaming.enabled
+			if (streaming.enabled) {
+				const ready = await fetch('/api/transcribe/prepare', { method: 'POST', signal: startup.signal })
+				if (!ready.ok) throw new Error('GPU音声認識を開始できません。CUDAの設定を確認してください。')
+			}
+			const { MicVAD: VAD, utils } = await import('@ricky0123/vad-web')
+			if (epoch.current !== ticket) return
 			const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/wake/listen`)
 			socket.current = ws
+			let waitingForPostWakeSpeech = false
 			await new Promise<void>((resolve, reject) => {
 				let ready = false
 				const timeout = window.setTimeout(() => reject(new Error('ウェイクワード検出の接続がタイムアウトしました。')), 15000)
@@ -121,11 +153,9 @@ export default function useHandsFree(options: Options) {
 					if (message.ready) { ready = true; window.clearTimeout(timeout); resolve() }
 					if (message.wake && session.current.wake(Date.now())) {
 						utterance.current.reset()
-						capture.current = inSpeech.current
-						if (capture.current) {
-							utterance.current.begin()
-							turnStartedAt.current = speechStartedAt.current ?? performance.now()
-						}
+						capture.current = false
+						turnStartedAt.current = null
+						waitingForPostWakeSpeech = inSpeech.current
 						firstUtterance.current = true
 						const oscillator = audioContext.createOscillator()
 						const gain = audioContext.createGain()
@@ -144,38 +174,53 @@ export default function useHandsFree(options: Options) {
 					if (epoch.current === ticket) { setError('ウェイクワード検出との接続が終了しました。'); void disable() }
 				}
 			})
-			const { MicVAD: VAD, utils } = await import('@ricky0123/vad-web')
 			const microphone = await VAD.new({
 				model: 'v5', startOnLoad: false, audioContext,
 				baseAssetPath: '/voice/', onnxWASMBasePath: '/voice/',
-				redemptionMs: 1200, minSpeechMs: 400, preSpeechPadMs: 300,
-				positiveSpeechThreshold: 0.7, negativeSpeechThreshold: 0.4,
+				redemptionMs: 768, minSpeechMs: 192, preSpeechPadMs: 300,
+				positiveSpeechThreshold: 0.55, negativeSpeechThreshold: 0.35,
 				getStream: async () => {
 					const media = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } })
 					if (epoch.current !== ticket) { media.getTracks().forEach((track) => track.stop()); throw new Error('Aborted') }
 					stream.current = media
 					return media
 				},
-				onFrameProcessed: (_probabilities, frame) => {
+				onFrameProcessed: (probabilities, frame) => {
 					if (epoch.current !== ticket) return
 					if (session.current.phase === 'standby' && ws.readyState === WebSocket.OPEN) {
 						if (ws.bufferedAmount > 65536) { setError('ウェイクワード処理が追いつきません。'); void disable(); return }
 						ws.send(frame.slice().buffer)
 					}
-					if (!utterance.current.push(frame, session.current.active && !requestBusy.current && !latest.current.processing)) {
+					const active = session.current.active && !requestBusy.current && !latest.current.processing
+					if (active && waitingForPostWakeSpeech && probabilities.isSpeech >= 0.55) {
+						waitingForPostWakeSpeech = false
+						capture.current = true
+						turnStartedAt.current = performance.now()
+						utterance.current.begin()
+						startTranscription()
+					}
+					if (!utterance.current.push(frame, active)) {
 						capture.current = false
+						transcription.current?.cancel()
+						transcription.current = null
 						setError('発話が30秒を超えました。短く区切って話してください。')
 					}
+					if (capture.current) transcription.current?.advance(utterance.current)
 					if (capture.current) session.current.activity(Date.now())
 				},
-				onSpeechRealStart: () => {
+				onSpeechStart: () => {
 					if (epoch.current !== ticket) return
 					inSpeech.current = true
 					speechStartedAt.current = performance.now()
+				},
+				onSpeechRealStart: () => {
+					if (epoch.current !== ticket) return
 					if (!session.current.active || requestBusy.current || latest.current.processing) return
+					if (waitingForPostWakeSpeech) return
 					capture.current = true
-					turnStartedAt.current = speechStartedAt.current
+					turnStartedAt.current ??= speechStartedAt.current
 					utterance.current.begin()
+					startTranscription()
 					session.current.activity(Date.now())
 					if (latest.current.playing) latest.current.onInterrupt()
 				},
@@ -183,22 +228,32 @@ export default function useHandsFree(options: Options) {
 					if (epoch.current === ticket) {
 						inSpeech.current = false
 						capture.current = false
+						waitingForPostWakeSpeech = false
+						transcription.current?.cancel()
+						transcription.current = null
+						if (session.current.active) utterance.current.reset()
 						speechStartedAt.current = null
 						turnStartedAt.current = null
 					}
 				},
-				onSpeechEnd: async () => {
+				onSpeechEnd: () => {
 					if (epoch.current !== ticket) return
 					inSpeech.current = false
+					waitingForPostWakeSpeech = false
 					const accepted = capture.current
 					capture.current = false
 					const speechEndedAt = performance.now()
 					const startedAt = turnStartedAt.current ?? speechStartedAt.current ?? speechEndedAt
 					speechStartedAt.current = null
 					turnStartedAt.current = null
-					const samples = utterance.current.take()
-					if (!session.current.active || !accepted || !samples.length || requestBusy.current || latest.current.processing) return
-					const listeningMs = speechEndedAt - startedAt
+					if (!accepted) { utterance.current.reset(); return }
+					void submitUtterance(speechEndedAt - startedAt, startedAt)
+				},
+			})
+
+			async function submitUtterance(listeningMs: number, startedAt: number) {
+					const current = transcription.current
+					if (!session.current.active || !utterance.current.length || requestBusy.current || latest.current.processing) return
 					requestBusy.current = true
 					session.current.phase = 'processing'
 					publish()
@@ -206,13 +261,23 @@ export default function useHandsFree(options: Options) {
 					request.current = controller
 					try {
 						const sttStartedAt = performance.now()
-						const form = new FormData()
-						form.append('audio', new Blob([utils.encodeWAV(samples)], { type: 'audio/wav' }), 'utterance.wav')
-						const response = await fetch('/api/transcribe', { method: 'POST', body: form, signal: controller.signal })
-						if (!response.ok) throw new Error('音声を文字起こしできませんでした。')
-						const result = await response.json() as { text: string }
+						let result: string
+						if (streamingEnabled.current) {
+							if (!current) throw new Error('発話中の音声認識が開始されませんでした。')
+							const pending = current.finish(utterance.current)
+							utterance.current.reset()
+							result = await pending
+						} else {
+							const samples = utterance.current.take()
+							const form = new FormData()
+							form.append('audio', new Blob([utils.encodeWAV(samples)], { type: 'audio/wav' }), 'utterance.wav')
+							form.append('hands_free', 'true')
+							const response = await fetch('/api/transcribe', { method: 'POST', body: form, signal: controller.signal })
+							if (!response.ok) throw new Error('音声を文字起こしできませんでした。')
+							result = (await response.json() as { text: string }).text
+						}
 						const sttMs = performance.now() - sttStartedAt
-						let text = result.text.trim()
+						let text = result.trim()
 						if (firstUtterance.current) text = stripWakePhrase(text)
 						firstUtterance.current = false
 						if (controller.signal.aborted || epoch.current !== ticket) return
@@ -250,6 +315,7 @@ export default function useHandsFree(options: Options) {
 					} catch (reason) {
 						if (!controller.signal.aborted && epoch.current === ticket) setError(reason instanceof Error ? reason.message : '音声処理に失敗しました。')
 					} finally {
+						if (transcription.current === current) transcription.current = null
 						if (epoch.current === ticket) {
 							requestBusy.current = false
 							session.current.activity(Date.now())
@@ -257,8 +323,7 @@ export default function useHandsFree(options: Options) {
 							publish()
 						}
 					}
-				},
-			})
+			}
 			if (epoch.current !== ticket) { await microphone.destroy(); return }
 			vad.current = microphone
 			session.current.standby(Date.now())
@@ -268,7 +333,10 @@ export default function useHandsFree(options: Options) {
 			timer.current = window.setInterval(() => {
 				const wasActive = session.current.active
 				session.current.tick(Date.now(), requestBusy.current || latest.current.processing, latest.current.playing)
-				if (wasActive && !session.current.active && ws.readyState === WebSocket.OPEN) ws.send('reset')
+				if (wasActive && !session.current.active) {
+					utterance.current.reset()
+					if (ws.readyState === WebSocket.OPEN) ws.send('reset')
+				}
 				publish()
 			}, 150)
 		} catch (reason) {
